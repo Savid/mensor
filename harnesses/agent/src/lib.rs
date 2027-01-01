@@ -13,6 +13,7 @@ pub mod hooks;
 mod list;
 mod questions;
 mod record;
+mod reset;
 mod setup;
 mod terminal;
 mod thread;
@@ -25,9 +26,10 @@ use std::time::{Duration, Instant};
 
 use harness_kit::reply::{Trace, cap};
 use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, caller};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use agent::{AGENTS, Agent, Left, NAMES, Options, Shown, Skip};
+use agent::{AGENTS, Agent, NAMES, Options, Shown, Skip};
 use helpers::Helper;
 use hooks::Desk;
 use list::{Kept, List};
@@ -35,7 +37,7 @@ use questions::{Open, Questions};
 use record::{Log, Record};
 use setup::{Next, Setup};
 use terminal::Terminal;
-use thread::{LEFT, STEPS, State, Thread, WATCH};
+use thread::{GO_ON, LEFT, STEPS, State, Thread, WATCH, names};
 
 /// How long an agent may take until it waits for a prompt, and then to take one.
 const START: Duration = Duration::from_secs(40);
@@ -66,6 +68,9 @@ const PAGE_MAX: u64 = 1_000_000;
 const TERMINALS: &str = "tty";
 /// So many have room for their sockets' paths.
 const TERMINALS_MAX: usize = 999_999;
+/// How long after its start a wait still has a thread go on. That takes up to some 100 s, and harness-kit's client gives up
+/// on a reply after 630.
+const LATEST: Duration = Duration::from_secs(500);
 /// Said when what was asked for is not done, as nobody would know of it.
 const GONE: &str = "its caller has gone, or the session is being stopped";
 /// Said when a request names a thread that is not here.
@@ -185,7 +190,7 @@ next turn on, and keeps its id and all it knows. They can be given without `text
                 "thread_wait",
                 "Wait until one of the threads settles (its turn is over, and that of every helper it started, whose report no \
 longer may wake it) or asks something, and give its answer, once, or the question for `thread_answer`; or until `timeout_ms`. An open question ends every wait at once until it is answered, unless `threads` names only others. Without `threads`, every thread \
-not yet settled, or whose answer was not given yet.",
+not yet settled, whose answer was not given yet, or that waits for a usage limit to be over. One that a usage limit stopped is `limited`, which ends one wait. If `resets_at` says when that is over, a later wait has it go on then; nothing else does, but a message.",
             )
             .field(Field::texts("threads", "The threads' ids; those whose answer was given already are skipped.", LISTED, (1, 80)))
             .field(Field::int("timeout_ms", "How long to wait, in ms; 120000 if not given.", 1000, 600_000))
@@ -222,7 +227,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
             )
             .field(thread())
             .operand("thread"),
-            Spec::new("threads", "List the threads this session started, as last seen: all at work, and the latest 100. Those from before it was opened again are `ended`."),
+            Spec::new("threads", "List the threads this session started, as last seen: all at work or waiting for a usage limit to be over, and the latest 100. Those from before it was opened again are `ended`."),
         ]
     }
 
@@ -627,16 +632,17 @@ impl Agents {
     }
 
     fn hand(&mut self, at: usize, entry: &str) -> Result<Reply, String> {
-        let left = self.desk.threads()[at].left.clone();
-        let Some(terminal) = self.changes(at)? else {
-            let mut ended = String::new();
-            if !left.is_empty() {
-                ended = format!(
-                    "\nFor its new options this was ended, which it had left running: {}",
-                    names(&left)
-                );
+        let limit = {
+            let thread = &self.desk.threads()[at];
+            (thread.state == State::Limited).then(|| thread.error.clone())
+        };
+        let (terminal, ended) = self.changes(at)?;
+        let Some(terminal) = terminal else {
+            let run = self.run(at, entry);
+            if let (Err(_), Some(why)) = (&run, limit) {
+                self.desk.threads()[at].limited(why);
             }
-            let skipped = self.run(at, entry).map_err(|why| format!("{why}{ended}"))?;
+            let skipped = run.map_err(|why| format!("{why}{ended}"))?;
             let mut reply = self.told(at, "goes on", skipped);
             reply.view += &ended;
             return Ok(reply);
@@ -653,27 +659,46 @@ impl Agents {
         ))
     }
 
-    /// The terminal of the thread at `at`, if its agent can go on there. One that is at rest and has other options now is
-    /// ended, to be started with them.
-    fn changes(&mut self, at: usize) -> Result<Option<Terminal>, String> {
-        let (agent, empty, terminal) = {
-            let thread = &self.desk.threads()[at];
-            if thread.options == thread.given || !thread.settled() {
-                return Ok(thread.terminal.clone());
-            }
-            let terminal = thread.terminal.clone();
-            (
-                thread.agent,
-                thread.empty.clone(),
-                terminal.filter(|_| !thread.draft),
-            )
+    /// Has the thread at `at` go on, whose usage limit is over: what there is to say of that.
+    fn resume(&mut self, at: usize) -> String {
+        let agent = self.desk.threads()[at].agent;
+        let why = match entry(agent, GO_ON).and_then(|entry| self.hand(at, &entry)) {
+            Ok(reply) => return reply.view,
+            Err(why) => why,
         };
-        // What its user typed there would be lost.
-        if let Some(terminal) = terminal {
-            terminal.untouched(agent, &empty)?;
+        // If nobody would know, the next wait has it go on.
+        if !caller::gone() {
+            let thread = &mut self.desk.threads()[at];
+            let why = format!("its usage limit is over, but it could not go on: {why}");
+            thread.unanswered(why, State::Error, Instant::now());
         }
+        String::new()
+    }
+
+    /// The terminal of the thread at `at`, if its agent can go on there. One that is at rest and has other options now, or
+    /// whose window offers something at a usage limit, is ended, to be started again: with that, what there is to say of it.
+    fn changes(&mut self, at: usize) -> Result<(Option<Terminal>, String), String> {
+        let (agent, empty, draft, ends, limited, terminal) = {
+            let thread = &self.desk.threads()[at];
+            let changed = thread.options != thread.given;
+            let limited = thread.state == State::Limited && !thread.typed;
+            let (empty, terminal) = (thread.empty.clone(), thread.terminal.clone());
+            let ends = changed && thread.settled();
+            (thread.agent, empty, thread.draft, ends, limited, terminal)
+        };
+        if let Some(terminal) = terminal {
+            let offers = limited && agent.screen(&terminal.look()?, draft).asks();
+            if !ends && !offers {
+                return Ok((Some(terminal), String::new()));
+            }
+            // What its user typed there would be lost.
+            if !offers && !draft {
+                terminal.untouched(agent, &empty)?;
+            }
+        }
+        let ended = self.desk.threads()[at].restarts();
         self.end(at, None)?;
-        Ok(None)
+        Ok((None, ended))
     }
 
     /// Runs the agent of the thread at `at`, and gives it the prompt in `entry`: what it asked and went on without. If it
@@ -814,7 +839,7 @@ impl Agents {
             among.extend(0..threads.len());
         }
         let ended = !among.is_empty() && among.iter().all(|&at| threads[at].state == State::Ended);
-        among.retain(|&at| !(threads[at].settled() && threads[at].told));
+        among.retain(|&at| !threads[at].done());
         among.sort_unstable();
         among.dedup();
         if among.is_empty() {
@@ -833,9 +858,10 @@ impl Agents {
             Ok(among) => among,
             Err(why) => return Reply::refused(why),
         };
-        let until =
-            Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS));
+        let began = Instant::now();
+        let until = began + Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS));
         let mut look = Instant::now();
+        let mut resumed = String::new();
         loop {
             // Those that end the wait.
             let mut stops = BTreeSet::new();
@@ -859,14 +885,31 @@ impl Agents {
                 }
                 look = Instant::now() + WATCH;
             }
-            {
-                let threads = self.desk.threads();
+            // One after the other.
+            let due = {
+                let (threads, now) = (self.desk.threads(), Timestamp::now());
                 stops.extend(among.iter().filter(|&&at| threads[at].tells()));
-            }
+                among.iter().copied().find(|&at| threads[at].due(now))
+            };
             if !stops.is_empty() || Instant::now() >= until {
-                return self.answer(&among, &stops, args);
+                let mut reply = self.answer(&among, &stops, args);
+                reply.view.insert_str(0, &resumed);
+                return reply;
             }
-            if !self.desk.news(until.min(look)) {
+            let due = due.filter(|_| began.elapsed() < LATEST);
+            if let Some(at) = due {
+                let went = self.resume(at);
+                if !went.is_empty() {
+                    resumed += &went;
+                    resumed += "\n";
+                }
+            }
+            // With nobody waiting, one that is due still is left to the next wait.
+            let cut = match due {
+                Some(_) => caller::gone(),
+                None => !self.desk.news(until.min(look)),
+            };
+            if cut {
                 return Reply::new(Reason::Bound, "the wait was cut short");
             }
         }
@@ -1053,7 +1096,9 @@ may go on. `thread_send` has a thread go on";
     fn end(&mut self, at: usize, why: Option<String>) -> Result<bool, String> {
         let terminal = self.desk.threads()[at].terminal.clone();
         let Some(terminal) = terminal else {
-            return Ok(false);
+            let thread = &mut self.desk.threads()[at];
+            // It may still wait for a usage limit to be over.
+            return Ok(thread.state == State::Limited && thread.ended(why, Instant::now()));
         };
         // Before the hooks that are held end, and they are held until then: the agent would go on with an answer.
         let open = (why.as_ref()).map_or("its thread was halted", |_| "its agent has ended");
@@ -1099,7 +1144,9 @@ may go on. `thread_send` has a thread go on";
             }
         }
         let foreign = all.len();
-        for thread in latest(&threads, |thread| !thread.settled()) {
+        for thread in latest(&threads, |thread| {
+            !thread.settled() || thread.resets().is_some()
+        }) {
             view.push(line(thread, false));
             all.push(facts(thread, self.clock));
         }
@@ -1174,6 +1221,11 @@ fn changed(thread: &Thread) -> Option<&'static str> {
     }
     match thread.state {
         State::Error if thread.settled() => Some("a thread failed"),
+        State::Limited if thread.settled() => Some(if thread.resets().is_some() {
+            "a thread is at a usage limit, and goes on after `resets_at` if `thread_wait` waits for it then, or with a message"
+        } else {
+            "a thread is at a usage limit, and goes on with a message"
+        }),
         State::Interrupted if thread.settled() => Some("the turn was interrupted"),
         _ => None,
     }
@@ -1341,6 +1393,7 @@ fn line(thread: &Thread, still: bool) -> String {
         "error" => "failed".to_owned(),
         "interrupted" => "was interrupted".to_owned(),
         "helpers_working" => format!("{still}has helpers at work"),
+        "limited" => format!("is {still}at a usage limit"),
         word => format!("is {still}{word}"),
     };
     if matches!(thread.state, State::Ended) && !thread.typed {
@@ -1396,6 +1449,9 @@ fn facts(thread: &Thread, clock: Clock) -> Value {
     if !matches!(thread.state, State::Ended) {
         facts["elapsed_s"] = json!(thread.elapsed().as_secs());
     }
+    if let Some(resets) = thread.resets() {
+        facts["resets_at"] = json!(resets);
+    }
     if let Some(terminal) = &thread.terminal {
         facts["terminal"] = json!(terminal.dir);
     }
@@ -1445,16 +1501,6 @@ fn entry(agent: &dyn Agent, text: &str) -> Result<String, String> {
         return Err("the message holds a control character other than a line break or a tab, which a terminal would take for a key: leave it out".to_owned());
     }
     agent.entry(text)
-}
-
-/// What a turn `left` running, in a line.
-fn names(left: &[Left]) -> String {
-    let names = left.iter().map(|left| format!("{} {}", left.kind, left.id));
-    let mut names = names.take(LEFT).collect::<Vec<_>>().join(", ");
-    if left.len() > LEFT {
-        let _ = write!(names, " and {} more", left.len() - LEFT);
-    }
-    names
 }
 
 /// The line that has this program tell the daemon at `socket`.

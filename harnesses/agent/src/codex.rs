@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::agent::{
-    About, Agent, Call, Did, Does, Done, Event, Heard, Model, Setting, Shown, Skip, Start,
+    About, Agent, Call, Did, Does, Done, Event, Failed, Heard, Model, Setting, Shown, Skip, Start,
     WithHelper, visible,
 };
 use crate::questions::{Answer, Choice, Kind, Question};
@@ -90,8 +90,11 @@ impl Agent for Codex {
             "projects={{{}={{trust_level=\"trusted\"}}}}",
             json!(thread.folder)
         ));
-        // Nobody is there to answer whether to update.
+        // Nobody is there to answer whether to update, or to go on with another model as a usage limit comes near.
         settings.push("check_for_update_on_startup=false".to_owned());
+        settings.push("notice.hide_rate_limit_model_nudge=true".to_owned());
+        // Else a command's output would stand in its window like its own words, which `error` reads.
+        settings.push("tui.raw_output_mode=false".to_owned());
         if let Some(effort) = thread.options.get("effort") {
             settings.push(format!("model_reasoning_effort={}", json!(effort)));
         }
@@ -173,21 +176,25 @@ impl Agent for Codex {
         Ok(models.collect())
     }
 
-    /// Among what came after the last message, which is above the row for the next.
-    fn error(&self, screen: &Screen) -> Option<String> {
-        let rows: Vec<_> = screen.text.lines().collect();
+    /// Among what came after the last message, which is above the row for the next. Codex has an empty row before and after
+    /// each thing it shows, and sets in all that a command printed. Of that only the rest of a row too long for the window
+    /// begins at its edge, right under that row.
+    fn error(&self, screen: &Screen) -> Option<Failed> {
+        let rows: Vec<_> = screen.whole.lines().collect();
         let last = rows.iter().rposition(|row| row.starts_with(MARKS))?;
         let since = rows[..last].iter().rposition(|row| row.starts_with(MARKS));
         let rows = &rows[since.unwrap_or(0)..last];
-        let at = rows.iter().rposition(|row| row.starts_with('■'))?;
-        let more = rows[at + 1..]
-            .iter()
-            .take_while(|row| !row.starts_with(['•', '─']));
-        let rows: Vec<_> = std::iter::once(&rows[at])
-            .chain(more)
-            .map(|row| row.trim())
-            .collect();
-        Some(rows.join("\n").trim_start_matches(['■', ' ']).to_owned())
+        let mut pairs = rows.windows(2);
+        let at = pairs.rposition(|two| two[0].is_empty() && two[1].starts_with('■'))?;
+        let rows = rows[at + 1..].iter().take_while(|row| !row.is_empty());
+        let rows: Vec<_> = rows.map(|row| row.trim()).collect();
+        let why = rows.join("\n").trim_start_matches(['■', ' ']).to_owned();
+        // `try again at 3:45 PM`, or `try again later`.
+        let limit = why.strip_prefix("You’ve hit your usage limit").map(|more| {
+            let when = more.rsplit_once("again").unwrap_or_default().1;
+            when.to_owned()
+        });
+        Some(Failed { why, limit })
     }
 
     fn hear(&self, mut said: Value) -> Option<Heard> {

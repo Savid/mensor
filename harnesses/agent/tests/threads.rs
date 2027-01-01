@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -51,12 +51,15 @@ impl Session {
 
     /// One of a copy of the harness, whose tty-harness can be exchanged.
     fn linked() -> Session {
-        let mut session = Session::new();
-        session.bin = session.dir.path().join("agent-harness");
-        sh("cp \"$1\" \"$2\"", BIN, &session.bin);
+        Session::new().link()
+    }
+
+    fn link(mut self) -> Session {
+        self.bin = self.dir.path().join("agent-harness");
+        sh("cp \"$1\" \"$2\"", BIN, &self.bin);
         let real = Path::new(BIN).with_file_name("tty-harness");
-        std::os::unix::fs::symlink(real, session.dir.path().join("tty-harness")).unwrap();
-        session
+        std::os::unix::fs::symlink(real, self.dir.path().join("tty-harness")).unwrap();
+        self
     }
 
     /// Puts `script` in the place of its tty-harness.
@@ -1168,7 +1171,7 @@ fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() 
     assert_eq!(reason(&failed), "changed", "{failed}");
     assert_eq!(state(&failed), "error");
     assert_eq!(reason(&s.read()), "changed");
-    assert!(view(&failed).contains("without an answer"));
+    assert!(view(&failed).contains("cannot be reached"));
     s.send("Window");
     let asks = s.wait();
     assert_eq!(reason(&asks), "changed");
@@ -1201,4 +1204,89 @@ impl Session {
             assert!(Instant::now() < until, "{read}");
         }
     }
+}
+
+/// The environment of a computer whose minute ends in `seconds`, as no agent says a time more exactly.
+fn minute_ends_in(seconds: u64) -> (&'static str, &'static str) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let ahead = (120 - seconds - now.as_secs() % 60) % 60;
+    ("TZ", format!("HERE-0:00:{ahead:02}").leak())
+}
+
+/// Whatever the agent: a wait tells of its usage limit, and the next has it go on.
+fn goes_on_after_a_limit(s: &Session) -> Value {
+    s.send("Limit 0");
+    let limited = s.wait();
+    assert_eq!(reason(&limited), "changed", "{limited}");
+    assert_eq!(state(&limited), "limited", "{limited}");
+    let thread = &limited["facts"]["threads"][0];
+    assert!(thread["resets_at"].is_u64(), "{limited}");
+    assert_eq!(thread["settled"], true);
+    // A slow computer is in the next minute by then.
+    let went = s.wait_ms(90_000);
+    assert_eq!(reason(&went), "done", "{went}");
+    let told = "a usage limit had stopped you, and it is over.";
+    assert!(view(&went).ends_with(told), "{went}");
+    // Nobody sent that.
+    let woken = |one: &Value| one["woken"] == "Its usage limit is over";
+    let record = s.record(1_000_000);
+    let woken: Vec<_> = record.iter().filter(|one| woken(one)).collect();
+    assert!(woken.len() == 1 && woken[0]["prompt"].as_str().unwrap().ends_with(told));
+    went
+}
+
+#[test]
+fn a_thread_goes_on_by_itself_once_its_usage_limit_is_over() {
+    let s = Session::with(&[minute_ends_in(12)]);
+    let started = s.start("Echo one");
+    s.wait();
+    let went = goes_on_after_a_limit(&s);
+    let terminal = &went["facts"]["threads"][0]["terminal"];
+    assert_eq!(*terminal, started["facts"]["terminal"]);
+    // With no time known only a message has it go on.
+    s.send("Limit");
+    assert_eq!(state(&s.wait()), "limited");
+    assert_eq!(reason(&s.wait()), "refused");
+    s.send("Limit 7200");
+    assert_eq!(state(&s.wait()), "limited");
+    assert_eq!(reason(&s.wait_ms(1000)), "bound");
+    // So does one that was halted.
+    s.halt();
+    assert_eq!(s.read()["facts"]["state"]["value"], "interrupted");
+    assert_eq!(reason(&s.wait_ms(1000)), "refused");
+    s.send("Echo two");
+    assert!(view(&s.wait()).ends_with("Echo two"));
+}
+
+#[test]
+fn one_that_cannot_go_on_after_its_limit_says_why() {
+    let s = Session::with(&[minute_ends_in(12)]);
+    s.start("Limit 0");
+    assert_eq!(state(&s.wait()), "limited");
+    // What someone typed in its window.
+    let terminal = s.read()["facts"]["terminal"].as_str().unwrap().to_owned();
+    let tty = Path::new(BIN).with_file_name("tty-harness");
+    let typed = Command::new(tty)
+        .args(["--dir", &terminal, "--json", "request"])
+        .arg(json!({"cmd": "send", "paste": "a draft"}).to_string())
+        .output()
+        .unwrap();
+    assert!(typed.status.success(), "{typed:?}");
+    let failed = s.wait_ms(90_000);
+    assert_eq!(state(&failed), "error", "{failed}");
+    assert!(
+        view(&failed).contains("could not go on: another message"),
+        "{failed}"
+    );
+    let record = s.ask("thread_record", json!({"thread": s.thread.get()}));
+    let last = record["facts"]["entries"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        (&last["kind"], &last["state"]),
+        (&json!("turn"), &json!("error")),
+        "{last}"
+    );
 }

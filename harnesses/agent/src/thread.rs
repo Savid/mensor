@@ -2,18 +2,23 @@
 //! window says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use harness_kit::reply::{cap, clip};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Call, Did, Does, Done, Event, Heard, Left, Options, Shown, WithHelper};
+use crate::agent::{
+    Agent, Call, Did, Does, Done, Event, Failed, Heard, Left, Options, Shown, WithHelper,
+};
 use crate::helpers::{Helper, Helpers};
 use crate::questions::{self, Answer, Open, Questions};
 use crate::record::Record;
+use crate::reset;
 use crate::terminal::{Screen, Terminal};
 
 /// The most bytes of a step's input or result, where a few steps are told of.
@@ -30,6 +35,15 @@ const ITS_TURN_ENDED: &str = "the turn it was asked in has ended";
 pub(crate) const WATCH: Duration = Duration::from_secs(3);
 /// How long a helper's report may take to wake the thread it is for.
 const REPORT: Duration = Duration::from_secs(10);
+/// How long after a usage limit that its agent said would be over by then it is tried again, as the limit may last a little
+/// longer, and how often.
+const AGAIN: Duration = Duration::from_mins(10);
+const TRIES: usize = 2;
+/// So many messages that an agent may have missed are told whole.
+const LATE: usize = 5;
+/// What a thread is told once its usage limit is over.
+pub(crate) const GO_ON: &str =
+    "Go on with what you were doing: a usage limit had stopped you, and it is over.";
 /// The most of a turn's last steps that are kept beside the record.
 pub(crate) const STEPS: usize = 50;
 
@@ -44,6 +58,8 @@ pub(crate) enum State {
     Idle,
     /// Its turn is over with no answer.
     Error,
+    /// The same, for a usage limit.
+    Limited,
     /// It was ended before its turn was over.
     Interrupted,
     /// Its agent ended with an earlier daemon of this session, which took along what it knew of it.
@@ -96,6 +112,7 @@ impl State {
             State::Working => "working",
             State::Idle => "idle",
             State::Error => "error",
+            State::Limited => "limited",
             State::Interrupted => "interrupted",
             State::Ended => "ended",
         }
@@ -136,6 +153,14 @@ pub(crate) struct Thread {
     pub(crate) reply: String,
     /// Why there is none.
     pub(crate) error: String,
+    /// When the usage limit that ended its turn is over, if that is known.
+    pub(crate) resets: Option<Timestamp>,
+    /// The messages that came into the turn at work, or its last, which it may not have got to.
+    late: VecDeque<String>,
+    /// How many more came before those.
+    earlier: usize,
+    /// How often the limit was to be over already.
+    early: usize,
     pub(crate) steps: VecDeque<Step>,
     /// What it and its helpers ask by a hook.
     pub(crate) questions: Questions,
@@ -194,6 +219,10 @@ impl Thread {
             doubted: None,
             reply: String::new(),
             error: String::new(),
+            resets: None,
+            late: VecDeque::new(),
+            earlier: 0,
+            early: 0,
             steps: VecDeque::new(),
             record,
             helpers: Helpers::default(),
@@ -253,9 +282,28 @@ impl Thread {
         !self.open() && self.working().next().is_none() && self.reports.is_none()
     }
 
-    /// Whether it ends a wait.
+    /// When a wait has it go on, in Unix seconds, if a usage limit ended its turn and it is known how long that lasts.
+    pub(crate) fn resets(&self) -> Option<i64> {
+        let resets = self.resets.filter(|_| self.state == State::Limited)?;
+        Some(resets.as_second())
+    }
+
+    /// Whether a usage limit ended its turn that is over `now`, and it rests.
+    pub(crate) fn due(&self, now: Timestamp) -> bool {
+        let over = self.resets.is_some_and(|resets| resets <= now);
+        self.state == State::Limited && over && self.settled()
+    }
+
+    /// Whether a wait for it has nothing to wait for: what there is to tell was told, and nothing but a message has it go on.
+    pub(crate) fn done(&self) -> bool {
+        self.settled() && self.told && self.resets().is_none()
+    }
+
+    /// Whether it ends a wait. A usage limit ends one, and the next waits until that is over.
     pub(crate) fn tells(&self) -> bool {
-        !self.questions.open.is_empty() || self.window.is_some() || self.settled()
+        !self.questions.open.is_empty()
+            || self.window.is_some()
+            || self.settled() && !(self.told && self.resets().is_some())
     }
 
     /// Its state in a word.
@@ -291,12 +339,15 @@ impl Thread {
             self.runs.insert("effort", effort);
         }
         // While the window says that it works, it may have been woken: no hook tells of that before its first step.
-        if ready
+        let limited = self.state == State::Limited && !self.typed;
+        // What it offers at a usage limit stands there until it is started again, and no report wakes it from that.
+        if (ready || limited && asks)
             && matches!(&self.reports, Some((_, since)) if now.duration_since(*since) >= REPORT)
         {
             self.reports = None;
         }
         self.window = None;
+        let asks = asks && !limited;
         if !(asks || ready && self.open()) {
             self.doubted = None;
             return;
@@ -310,15 +361,16 @@ impl Thread {
         } else {
             // As when it was interrupted, or could not reach its model.
             self.doubted = None;
-            let why = self.agent.error(screen);
             // Not the window itself: all that the thread works with may stand there, and this is kept and told.
             let title = self.agent.about().title;
-            let unsaid = || {
-                format!(
+            let unsaid = || Failed {
+                why: format!(
                     "{title} ended its turn without an answer or a word of why: its window may show more"
-                )
+                ),
+                limit: None,
             };
-            self.fail(why.unwrap_or_else(unsaid), now);
+            let failed = self.agent.error(screen).unwrap_or_else(unsaid);
+            self.fail(failed, now);
             self.strays();
         }
     }
@@ -355,8 +407,13 @@ impl Thread {
         }
         let by = who.unwrap_or(&self.id).to_owned();
         let mut began = json!({"kind": "turn", "state": "working"});
-        if let Event::Woken { why, .. } = &event {
-            began["woken"] = json!(whole(why));
+        match &event {
+            Event::Woken { why, .. } => began["woken"] = json!(whole(why)),
+            // Nobody sent that.
+            Event::Prompt(prompt) if words(prompt) == GO_ON => {
+                began["woken"] = json!("Its usage limit is over");
+            }
+            _ => {}
         }
         let prompted = if let Event::Prompt(prompt) | Event::Woken { prompt, .. } = &event {
             began["prompt"] = json!(whole(prompt));
@@ -389,7 +446,15 @@ impl Thread {
                 self.work();
                 self.reply.clear();
                 self.steps.clear();
+                self.late.clear();
+                self.earlier = 0;
                 self.began = now;
+            } else if let Event::Prompt(prompt) = &event {
+                self.late.push_back(whole(prompt));
+                if self.late.len() > LATE {
+                    self.late.pop_front();
+                    self.earlier += 1;
+                }
             }
             self.note(None, began);
             if let Event::Prompt(prompt) = &event {
@@ -455,12 +520,12 @@ impl Thread {
                     self.over(State::Idle, now);
                 }
             }
-            Event::Failed(why) => {
+            Event::Failed(failed) => {
                 self.helpers.over(by);
                 if let Some(id) = who {
                     self.rest(id, State::Error, "");
                 } else {
-                    self.fail(why, now);
+                    self.fail(failed, now);
                 }
             }
             Event::Interrupted => {
@@ -679,11 +744,75 @@ impl Thread {
     }
 
     /// Its turn has ended with no answer.
-    fn fail(&mut self, why: String, now: Instant) {
+    fn fail(&mut self, Failed { why, limit }: Failed, now: Instant) {
+        let Some(when) = limit else {
+            return self.unanswered(why, State::Error, now);
+        };
+        let wall = ZonedDateTime::now();
+        self.resets = reset::time(&when, &wall);
+        if self.resets.is_some_and(|over| over > wall.timestamp()) {
+            self.early = 0;
+        } else if self.resets.is_some() {
+            self.early += 1;
+            self.resets = (self.early <= TRIES).then(|| wall.timestamp() + AGAIN);
+        }
+        self.unanswered(why, State::Limited, now);
+    }
+
+    /// Its agent is about to be ended, to be started again: what ends with that, and what may be lost, in words.
+    pub(crate) fn restarts(&mut self) -> String {
+        let mut left = self.left.clone();
+        left.extend(self.working().map(|helper| Left {
+            id: helper.id.clone(),
+            kind: "helper".to_owned(),
+            what: helper.task.clone().unwrap_or_default(),
+        }));
+        // No hook tells whether its model was given one. After a turn with an answer it was, or is with the next.
+        let cut = matches!(self.state, State::Limited | State::Interrupted);
+        let late = if cut {
+            self.late.clone()
+        } else {
+            VecDeque::new()
+        };
+        if left.is_empty() && late.is_empty() {
+            return String::new();
+        }
+        let mut words = "\nIts agent was ended for that".to_owned();
+        if !left.is_empty() {
+            let _ = write!(
+                words,
+                ", and with it what it had left running: {}",
+                names(&left)
+            );
+        }
+        if !late.is_empty() {
+            words += "\nIt may not have these messages, which came into the turn that its usage limit ended:";
+            for message in &late {
+                let _ = write!(words, "\n- {}", clip(message, CUT));
+            }
+            if self.earlier > 0 {
+                let _ = write!(words, "\nand {} earlier ones", self.earlier);
+            }
+        }
+        let earlier = if late.is_empty() { 0 } else { self.earlier };
+        self.record
+            .add(json!({"kind": "restart", "left": left, "late": late, "earlier": earlier}));
+        words
+    }
+
+    /// It is at its usage limit still, as it could not be started again, which was told.
+    pub(crate) fn limited(&mut self, why: String) {
+        self.state = State::Limited;
+        self.error = why;
+        self.told = true;
+    }
+
+    /// Its turn has ended so, and that leaves it in that `state`.
+    pub(crate) fn unanswered(&mut self, why: String, state: State, now: Instant) {
         self.typed = false;
         self.reply.clear();
         self.error = why;
-        self.over(State::Error, now);
+        self.over(state, now);
     }
 
     /// It has come to rest so, and with it its turn, if that was not over.
@@ -692,16 +821,26 @@ impl Thread {
         let mut entry = json!({"kind": "turn", "state": state.word()});
         match state {
             State::Idle => entry["reply"] = json!(whole(&self.reply)),
-            State::Error => entry["error"] = json!(whole(&self.error)),
+            State::Error | State::Limited => entry["error"] = json!(whole(&self.error)),
             _ => {}
         }
-        if state != State::Error {
+        if !matches!(state, State::Error | State::Limited) {
             self.error.clear();
         }
-        if self.state == State::Working {
+        let was = std::mem::replace(&mut self.state, state);
+        if state == State::Interrupted && was != State::Limited {
+            self.late.clear();
+            self.earlier = 0;
+        }
+        if let Some(resets) = self.resets() {
+            entry["resets_at"] = json!(resets);
+        }
+        if was == State::Working || was == State::Limited && state == State::Error {
             self.note(None, entry);
         }
-        self.state = state;
+        if state == State::Idle {
+            self.early = 0;
+        }
         self.told = false;
         self.took.get_or_insert(now.duration_since(self.began));
         // A helper's may go on.
@@ -717,7 +856,9 @@ impl Thread {
 
     /// Its agent has ended `now`, and all that ran under it, `why` if not by a halt: whether that cut something short.
     pub(crate) fn ended(&mut self, why: Option<String>, now: Instant) -> bool {
-        let (open, cut) = (self.open(), !self.settled());
+        // One that waits for a usage limit to be over does so no more.
+        let cut = !self.settled() || self.state == State::Limited;
+        let open = self.open();
         self.seen_at = now;
         self.terminal = None;
         self.unseen = None;
@@ -736,7 +877,7 @@ impl Thread {
         match why {
             _ if !cut => {}
             None => self.over(State::Interrupted, now),
-            Some(why) if open => self.fail(why, now),
+            Some(why) if open => self.unanswered(why, State::Error, now),
             Some(why) => {
                 self.error = why;
                 self.over(State::Error, now);
@@ -755,6 +896,16 @@ fn action(input: &Value) -> String {
 /// The words of `text`, by which a message is known: an agent may change the space between them.
 fn words(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What a turn `left` running, in a line.
+pub(crate) fn names(left: &[Left]) -> String {
+    let names = left.iter().map(|left| format!("{} {}", left.kind, left.id));
+    let mut names = names.take(LEFT).collect::<Vec<_>>().join(", ");
+    if left.len() > LEFT {
+        let _ = write!(names, " and {} more", left.len() - LEFT);
+    }
+    names
 }
 
 /// `text` as the record holds it.

@@ -62,7 +62,7 @@ pub(crate) trait Agent: Debug + Sync {
     fn models(&self, words: &str) -> Result<Vec<Model>, String>;
 
     /// What its window says of why its last turn ended without an answer.
-    fn error(&self, _screen: &Screen) -> Option<String> {
+    fn error(&self, _screen: &Screen) -> Option<Failed> {
         None
     }
 
@@ -259,10 +259,19 @@ pub(crate) enum Event {
         /// All that it left at work under the thread, if it says that.
         left: Option<Vec<Left>>,
     },
-    /// The turn is over without an answer, for this reason.
-    Failed(String),
+    /// The turn is over without an answer.
+    Failed(Failed),
     /// Its user interrupted it in its window.
     Interrupted,
+}
+
+/// Why a turn has no answer.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    /// In the agent's words.
+    pub(crate) why: String,
+    /// If that is a usage limit: the words that begin with when it is over, or none.
+    pub(crate) limit: Option<String>,
 }
 
 /// What goes on once a turn is over: a helper, or a command, a schedule or the like, which may wake its agent.

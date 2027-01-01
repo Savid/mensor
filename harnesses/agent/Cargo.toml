@@ -17,6 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 harness-kit.workspace = true
+# An agent says by the clock on the wall when a usage limit is over.
+jiff.workspace = true
 # To wait for a hook to go, for a call's end and for news of the thread at once, without `unsafe`.
 rustix = { workspace = true, features = ["std", "event", "process"] }
 serde.workspace = true

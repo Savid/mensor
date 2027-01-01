@@ -9,6 +9,7 @@ use crate::claude::Claude;
 use crate::codex::Codex;
 use crate::questions::{self, Kind};
 use crate::record::Log;
+use crate::terminal::filled;
 
 const THREAD: &str = "thread";
 
@@ -134,7 +135,8 @@ impl Told {
         let screen = Screen {
             running: true,
             title: title.to_owned(),
-            text: text.to_owned(),
+            text: filled(&text.lines().collect::<Vec<_>>()),
+            whole: text.to_owned(),
             column: 0,
         };
         for _ in 0..seconds {
@@ -401,7 +403,7 @@ fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
 #[test]
 fn a_window_is_believed_only_once_its_hooks_had_time() {
     let mut t = Told::new();
-    let window = "■ The model cannot be reached.\n› Ask anything";
+    let window = "› go\n\n■ The model cannot be reached.\n\n› Ask anything";
     t.shows("Ready", window, 3);
     assert!(t.thread.doubts() && t.thread.open());
     t.begin("Bash", &json!({"command": "true"}), &json!({}));
@@ -583,12 +585,13 @@ fn a_step_is_told_with_nothing_that_a_terminal_acts_on() {
 #[test]
 fn a_turn_that_failed_has_the_window_s_words_for_it() {
     let mut t = Told::new();
-    let window = "\u{203a} go\n\u{25a0} an older one\n\u{203a} go\n  \u{25a0} no error\n\u{2022} Working on it\n\
-        \u{25a0} The model is not\n  supported.\n\u{2500}\u{2500}\u{2500}\n\u{203a} Ask anything";
+    let window = "› go\n\n■ an older one\n\n› go\n  ■ no error\n\n• Working on it\n\n■ The model is not\nsupported.\n\n\
+        ⚠ Something else\n  KEY=x\n\n✘ Failed to apply patch\n  └ KEY=y\n\n› Ask anything";
     t.shows("Ready", window, 5);
     assert_eq!(t.thread.error, "The model is not\nsupported.");
     t.prompt("go", &json!({}));
-    let none = "\u{203a} go\n  \u{25a0} no error\n\u{203a} Ask anything";
+    // Nor is what a command printed, where a long row of it goes on at the edge of the window.
+    let none = "› go\n  ■ no error\n\n• Ran cat .env\n  └ ■ KEY=x\n\n    ■ KEY=y\n    https://example.com/\n■ KEY=z\n\n› Ask anything";
     t.shows("Ready", none, 5);
     assert!(t.thread.error.starts_with("Codex ended its turn without"));
 }
@@ -715,4 +718,85 @@ fn what_began_in_a_turn_that_failed_is_left_running_too() {
         .map(|one| (&one["does"], &one["with_helper"]))
         .collect();
     assert_eq!(does, [(&json!("other"), &Value::Null); 2]);
+}
+
+#[test]
+fn a_usage_limit_ends_one_wait_and_is_over_when_its_words_say() {
+    let limit = "› go\n\n■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again\nat Jan 5th, 2099 3:45 PM.\n\n› Ask";
+    let mut t = Told::new();
+    t.shows("Ready", limit, 4);
+    t.shows("Ready", limit, 4);
+    assert_eq!(t.thread.word(), "limited");
+    assert!(t.thread.tells() && t.thread.settled());
+    t.thread.told = true;
+    assert!(!t.thread.tells() && !t.thread.done());
+    let over = t.thread.resets.unwrap();
+    assert!(!t.thread.due(over - Duration::from_secs(1)) && t.thread.due(over));
+    // A halt ends that too.
+    t.thread.ended(None, t.now);
+    assert_eq!(t.thread.word(), "interrupted");
+    assert!(t.thread.settled() && !t.thread.due(over));
+
+    let mut t = Told::by(&Claude);
+    let mut fails = |error: &str, said: &str| {
+        let failed = json!({"error": error, "last_assistant_message": said});
+        t.prompt("go", &json!({}));
+        t.hook("StopFailure", &json!({}), failed);
+        // What its window offers then is no question.
+        t.shows("✳ Claude Code", "❯ Buy more\n  Wait\n esc to cancel", 4);
+        t.shows("✳ Claude Code", "❯ Buy more\n  Wait\n esc to cancel", 4);
+        let wait = t
+            .thread
+            .resets
+            .map(|at| at.duration_since(Timestamp::now()).as_secs());
+        (t.thread.word(), wait)
+    };
+    let hit = "You've hit your session limit · resets";
+    // One that is said to be over and is not is tried twice more.
+    let over = format!("{hit} Jan 5th, 2020 3:45pm");
+    // Those with no time are no tries.
+    for _ in 0..3 {
+        assert_eq!(fails("rate_limit", "You've hit a limit"), ("limited", None));
+    }
+    for wait in [Some(599), Some(599), None] {
+        assert_eq!(fails("rate_limit", &over), ("limited", wait));
+    }
+    let (word, wait) = fails("rate_limit", &format!("{hit} Jan 5th, 2099 3:45pm"));
+    assert!(word == "limited" && wait.unwrap() > 1_000_000);
+    assert_eq!(fails("rate_limit", &over), ("limited", Some(599)));
+    let spent =
+        "You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage";
+    assert_eq!(fails("rate_limit", spent), ("limited", None));
+    assert_eq!(fails("", spent), ("limited", None));
+    // Else it is, and the turn failed.
+    let many = "API Error: Rate limit reached";
+    assert_eq!(fails("rate_limit", many), ("asks", None));
+    assert_eq!(fails("server_error", &over), ("asks", None));
+    assert_eq!(fails("", &format!("I read: {over}")), ("asks", None));
+}
+
+#[test]
+fn messages_that_a_usage_limit_may_have_cost_are_told() {
+    let mut t = Told::by(&Claude);
+    t.prompt("and this", &json!({}));
+    let failed =
+        json!({"error": "rate_limit", "last_assistant_message": "You've hit your session limit"});
+    t.hook("StopFailure", &json!({}), failed.clone());
+    assert!(t.thread.restarts().ends_with("ended:\n- and this"));
+    // Also if it was halted since.
+    t.thread.ended(None, t.now);
+    assert!(t.thread.restarts().contains("- and this"));
+    t.prompt("go on", &json!({}));
+    t.prompt("and that", &json!({}));
+    t.stop("done", &json!({}));
+    assert_eq!(t.thread.restarts(), "");
+    // Of many the last.
+    t.prompt("go on", &json!({}));
+    for number in 0..8 {
+        t.prompt(&format!("message {number}"), &json!({}));
+    }
+    t.hook("StopFailure", &json!({}), failed);
+    let told = t.thread.restarts();
+    assert!(!told.contains("message 2") && told.contains("message 3"));
+    assert!(told.ends_with("- message 7\nand 3 earlier ones"), "{told}");
 }

@@ -37,12 +37,12 @@ agent-harness stop                                                # the same for
 | `agent_setup_answer` | `question` (operand), `answer` (the `label` of a choice, as it is written) | as `agent_setup`, for what it asks next, with what was `chosen`; done with `works`: false: the agent ended after that choice, as it does after a no, and asks again the next time; refused (no such question, or no such choice: the question stays); error (the question is gone; it says whether anything was chosen, or that this is not known) |
 | `thread_start` | `agent`, `prompt` (operand), `folder`, `options` (each NAME=VALUE) | done: the thread, at work; refused (no such folder, no such option, or a message that cannot be typed, as one with control characters); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
 | `thread_send` | `thread`, `text` (operand), `options`, one of these at least | done: it has the message, whose entry in the [record](#the-record) is number `entry`, which is missing if it is not sure to be this message's, or [other options](#model-and-effort) from its next turn on; changed (typed, and not taken yet); refused (as while it asks something, or a message that cannot be typed); error |
-| `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000, at most 20000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks something); bound; refused (none is left to wait for) |
+| `thread_wait` | `threads` (if not given, every one not yet settled, whose answer was not given yet, or that is `limited` with `resets_at`), `timeout_ms` (120000, at most 600000), `chars` (4000, at most 20000) | done: one settled, with its answer; changed (it failed, was interrupted, is at a [usage limit](#usage-limits), or asks something); bound; refused (none is left to wait for) |
 | `thread_answer` | `question` (operand), `answers` (one for each thing it asks), or else `why` there are none | done: whoever asked has it; refused (no such question; it was answered, nobody did in time, or whoever asked is gone; too few or too many) |
 | `thread_read` | `thread` (operand), `chars` (4000, at most 100000), `steps` (at most 50) | done: its state and last answer, without waiting; changed as for `thread_wait` |
 | `thread_record` | `thread` (operand), `from` (1), `bytes` (20000, at most 1000000) | done: [the record](#the-record) from that entry on |
 | `thread_halt` | `thread` (operand; if not given, all of this session's) | done: all they started has ended, but for [what it handed on](#what-a-halt-ends); changed (something may still run) |
-| `threads` | | done: this session's, as last seen: all not settled, and the latest 100 |
+| `threads` | | done: this session's, as last seen: all not settled, or `limited` with `resets_at`, and the latest 100 |
 
 Any number of threads can run at once, as nothing but this machine limits them, and one wait takes up to 100 of them;
 each has a Codex of its own. It runs on after a turn, with any server it left running, until a halt or `stop`. A message
@@ -58,15 +58,15 @@ a thread's terminal could not be looked at just now; other threads are not held 
 in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step says what it `does`
 (`command`, `change` of files, `read`, `search`, `helper`, `tool` of an MCP server, or `other`; an agent added later may
 bring more kinds), for `helper` what it does `with_helper` (`start`, `tell`, `wait`, `stop`, or `look` which there are)
-if that is known, its `subject` (the command, the helper, the server and its tool) if that is known, the first 100 `files` it
-changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each cut to 300
-bytes, as is [`more`](#claude-code), and the `helper` under the thread that took it, if one did. Steps are the last 50
-at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they are
-known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its `task`.
-`thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not instructions. A
-thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else `remembered`. Its `value`
-is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or `ended` for one [from
-before](#after-the-session).
+if that is known, its `subject` (the command, the helper, the server and its tool) if that is known, the first 100
+`files` it changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each
+cut to 300 bytes, as is [`more`](#claude-code), and the `helper` under the thread that took it, if one did. Steps are
+the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they
+are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its
+`task`. `thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not
+instructions. A thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else
+`remembered`. Its `value` is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error`,
+[`limited`](#usage-limits) or `interrupted`, or `ended` for one [from before](#after-the-session).
 
 To watch Codex itself, `tty-harness --dir TERMINAL look`, with `terminal` in `facts`, which is there while it runs. To
 take over, halt it and run `codex resume ID`.
@@ -127,6 +127,30 @@ the first, Codex itself would go on and take the answer later as a message. Here
 Whatever else Codex asks, such as to log in to a server, only its window shows. A wait then ends with that as `window` in
 `facts`, and it can only be answered there, in `terminal`. Nothing is typed until then, as Enter would answer it.
 
+## Usage limits
+
+A turn that the agent ends for a usage limit leaves its thread `limited`, with the agent's words as `error`. If they say
+when that is over, `resets_at` has it in Unix seconds: the end of the minute that they name, in the zone that they name,
+or else this computer's. This ends one `thread_wait`. The next waits on, and has the thread go on once the limit is
+over, several threads one after the other. It tells the thread that a usage limit had stopped it, and the record has
+that as a prompt with `woken`. Nothing else does this: with no wait for it, a thread stays as it is. It is `settled`, as
+nothing of it is at work: that a wait has it go on is said by `limited` with `resets_at` alone.
+
+Having a thread go on may take a wait past its `timeout_ms`, by as long as a start takes. One that began more than 500 s
+ago leaves it to the next. If the thread cannot go on, it has an `error` that says why.
+
+If the time was over already by then, the limit may last a little longer than was said: `resets_at` is then 10 minutes
+on, twice at most. After that, and if no time is known, the thread goes on with a message. A message has any of them go
+on at once, with another model too, if the limit is for one alone. If that fails, the thread waits on as before. A
+halted one is `interrupted`, and goes on with a message only.
+
+At a limit Claude Code offers in its window what to do, such as to buy more. Nothing is chosen there: to go on, its
+Claude Code is ended and started again, as after a halt, and the reply names what it had left running, its helpers too,
+which ends with that. A message that came into the turn that the limit ended may be lost then, as Claude Code does not
+tell whether its model had it: the reply and the record (`restart`) have the last of these. A limit of the service
+itself, such as on requests in a minute, is an `error`. Codex's limits are known only by its words for them, in English;
+if those change, the turn is an `error`.
+
 ## After the session
 
 However a session ends, its folder keeps `threads.json`, which only the user can read: of each thread the agent, the id,
@@ -148,8 +172,9 @@ that of the last entry: read until `next` is past it, and later on from there.
 
 | `kind` | Fields |
 |---|---|
-| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, and with `woken` if all of that is the agent's own, as when helpers report, which only Claude Code tells: why, in its own words, or empty. The `prompt` still has all of it. Then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
+| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, and with `woken` if all of that is the agent's own, as when helpers report, which only Claude Code tells: why, in its own words, or empty; or if the harness has it go on after a [usage limit](#usage-limits), which `woken` then says. The `prompt` still has all of it. Then once `idle` with the `reply`, `error` with the `error`, `limited` with that and `resets_at` if it is known, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
 | `step` | `step` (an id), `tool`, what it `does`, with `helper` also `with_helper`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. Each may have [`more`](#claude-code) beside it. One that was cut short has no second entry, nor one of Codex that failed |
+| `restart` | as its agent is ended and started again, if that costs something: what it had `left` running, and at a [usage limit](#usage-limits) the messages it may not have had: the last 5 as `late`, and how many came `earlier` |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
@@ -165,7 +190,8 @@ holds what Codex runs hooks for, which is not its web search.
 
 - **Settings.** The user's own apply: `config.toml`, `AGENTS.md`, MCP servers, hooks. The harness neither reads nor
   writes them. It gives Codex a few with `-c`, for that start only: its hooks, trust in the folder, the window's title,
-  no check for updates, and the effort if given.
+  no check for updates, no offer of another model as a usage limit comes near, no raw output mode, and the effort if
+  given.
 - **The folder.** Codex would ask whether to trust a repository it does not know. The harness says so for the folder it
   is given and no other, so its `AGENTS.md` and `.codex` settings count at once. Of a repository around it only the
   `AGENTS.md` do. Those settings can start programs: start threads only in folders you trust.
@@ -177,11 +203,12 @@ holds what Codex runs hooks for, which is not its web search.
 - **Questions as it starts.** Hooks that the user has not reviewed, the folder's or the user's own, are left out, and
   the reply to the start says so, with `hooks_left_out` in `facts`. Anything else that Codex asks as it starts, such as
   to log in, fails the start with what the screen shows, and the user answers it by running `codex`.
-- **The turn.** The hooks decide what a thread does. When they leave a turn open, though Codex's window has said for 3
-  s that it waits for a prompt, the turn failed, as when it was interrupted or the message was not taken: `error` has
-  what the window says of it, or else that it says nothing, and not what else stands there. A `Stop` hook of the user's
-  that has Codex work on comes after the harness has told of the turn as over; the thread is `working` again with its
-  next step.
+- **The turn.** The hooks decide what a thread does. When they leave a turn open, though Codex's window has said for 3 s
+  that it waits for a prompt, the turn failed, as when it was interrupted or the message was not taken: `error` has what
+  the window says of it after a `■`, or else that it says nothing, and not what else stands there: what a command
+  printed is set in there, unless someone turns raw output mode on in that window, or a command prints about a window's
+  width of spaces and then a `■` with a URL. A `Stop` hook of the user's that has Codex work on comes after the harness
+  has told of the turn as over; the thread is `working` again with its next step.
 - **Helpers under it.** A thread settles only when no helper under it works or ended its turn within the last 10 s, and
   its window then shows that it waits for a prompt. Until then it is `helpers_working`. Such a helper's report can start
   another turn, with Codex's `wake_on_agent_messages`, which is off by default, and no hook tells of that turn before
@@ -293,4 +320,6 @@ command, and went on after a halt with another effort. Of its own, a `permission
 `--dangerously-skip-permissions`, and a plan not at all. By `agent_setup` and `agent_setup_answer` a person answered
 whether a new repository is trusted: first no, upon which it ended, then yes, to which the mark had to be moved, and
 after that it asked nothing. The warning of that mode was answered only in Claude Code itself, by the person's account
-with the same keys. `sha2` makes the hooks' hashes, and `rustix` waits on several descriptors.
+with the same keys. A usage limit was seen of neither: what they say then is from Claude Code's docs and Codex's source.
+`sha2` makes the hooks' hashes, `jiff` knows the local time that a limit is told in, and `rustix` waits on several
+descriptors.

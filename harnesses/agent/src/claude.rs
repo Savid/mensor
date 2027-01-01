@@ -10,8 +10,8 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::agent::{
-    About, Agent, Call, Did, Does, Done, Event, First, Heard, Left, Model, Setting, Shown, Start,
-    WithHelper, visible,
+    About, Agent, Call, Did, Does, Done, Event, Failed, First, Heard, Left, Model, Setting, Shown,
+    Start, WithHelper, visible,
 };
 use crate::questions::{self, Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
@@ -324,8 +324,19 @@ impl Agent for Claude {
                 }
             }
             "StopFailure" => {
-                let why = text("last_assistant_message");
-                Event::Failed(if why.is_empty() { text("error") } else { why })
+                let (kind, mut why) = (text("error"), text("last_assistant_message"));
+                let limited = match kind.as_str() {
+                    "" => why.starts_with("You've hit your "),
+                    // A limit of the service itself, such as on requests in a minute, has that kind too.
+                    kind => kind == "rate_limit" && !why.starts_with("API Error:"),
+                };
+                // The plan's limits say when they are over. Others, as on what the user may spend, do not.
+                let when = why.rsplit_once("resets ").unwrap_or_default().1;
+                let limit = limited.then(|| when.to_owned());
+                if why.is_empty() {
+                    why = kind;
+                }
+                Event::Failed(Failed { why, limit })
             }
             "Interrupt" => Event::Interrupted,
             _ => return None,
@@ -684,6 +695,7 @@ mod tests {
             running: true,
             title: "✳ Claude Code".to_owned(),
             text: rows.join("\n"),
+            whole: rows.join("\n"),
             column,
         }
     }
