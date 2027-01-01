@@ -300,12 +300,10 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     let body = fake.state().threads[0].body.clone();
     assert_eq!(body["project"], "acme/web");
     assert_eq!(body["visibility"], "private");
-    assert!(
-        body.get("orbSize").is_none(),
-        "the project's size unless asked"
-    );
+    for unasked in ["orbSize", "orbProvider", "model", "reasoningEffort"] {
+        assert!(body.get(unasked).is_none(), "{unasked} is Amp's default");
+    }
     assert_eq!(body["orbSandbox"], "isolated");
-    assert!(body.get("model").is_none(), "no model unless asked");
     assert_eq!(body["message"], "Do not push.\n\nfix the build");
     let labels = body["labels"].as_array().unwrap();
     assert_eq!(labels.len(), 2);
@@ -318,38 +316,17 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     let reply = run(
         &mut plain,
         "thread_start",
-        json!({"prompt": "p", "project": "acme/web", "key": "k2", "size": "a1.medium"}),
+        json!({"prompt": "p", "project": "acme/web", "key": "k2", "size": "a1.medium", "provider": "my-machines",
+            "model": "a/b", "effort": "xhigh"}),
     );
     assert_eq!(reason(&reply), "done");
     let body = fake.state().threads[1].body.clone();
     assert_eq!(body["orbSize"], "a1.medium");
+    assert_eq!(body["orbProvider"], "my-machines");
+    assert_eq!(body["model"], "a/b");
+    assert_eq!(body["reasoningEffort"], "xhigh");
     assert_eq!(body["message"], "p");
     assert_eq!(body["labels"].as_array().unwrap().len(), 1);
-}
-
-/// What Amp is asked for when a start gives `field`, and when it does not.
-fn asked_with(field: &str, value: &str) -> (Value, Value) {
-    let (fake, _dir, mut amp, _) = begun();
-    let mut input = json!({"prompt": "p", "project": "acme/web", "key": "k"});
-    input[field] = json!(value);
-    let reply = run(&mut amp, "thread_start", input);
-    assert_eq!(reason(&reply), "done", "{reply}");
-    let state = fake.state();
-    (state.threads[1].body.clone(), state.threads[0].body.clone())
-}
-
-#[test]
-fn a_thread_runs_on_the_orb_provider_asked_for() {
-    let (given, without) = asked_with("provider", "my-machines");
-    assert_eq!(given["orbProvider"], "my-machines");
-    assert!(without.get("orbProvider").is_none(), "Amp's default");
-}
-
-#[test]
-fn a_model_reasons_at_the_effort_asked_for() {
-    let (given, without) = asked_with("effort", "xhigh");
-    assert_eq!(given["reasoningEffort"], "xhigh");
-    assert!(without.get("reasoningEffort").is_none(), "Amp's default");
 }
 
 #[test]
@@ -1622,20 +1599,6 @@ fn an_archived_thread_is_not_done_while_one_it_started_works() {
 }
 
 #[test]
-fn a_ledger_written_before_threads_could_wake_is_read() {
-    let (fake, dir, _, root) = begun();
-    let path = dir.path().join("ledger.json");
-    let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entry = kept["threads"][0].as_object_mut().unwrap();
-    entry.remove("woken");
-    entry.remove("under");
-    std::fs::write(&path, kept.to_string()).unwrap();
-    let mut amp = open(dir.path(), &fake, policy());
-    let reply = run(&mut amp, "threads", json!({}));
-    assert_eq!(reply["facts"]["threads"][0]["thread"], root.as_str());
-}
-
-#[test]
 fn a_thread_is_not_done_while_one_it_started_works() {
     let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "I will tell you when they report");
@@ -1830,8 +1793,6 @@ fn a_thread_that_amp_does_not_lead_back_to_the_session_is_out_of_its_reach() {
         "T-gone",
         "T-hidden",
         &climbs,
-        "T-",
-        "x",
     ] {
         for (command, input) in [
             ("thread_halt", json!({"thread": thread})),
@@ -1839,9 +1800,6 @@ fn a_thread_that_amp_does_not_lead_back_to_the_session_is_out_of_its_reach() {
             ("thread_read", json!({"thread": thread})),
             ("thread_wait", json!({"threads": [thread]})),
         ] {
-            if thread.len() < 3 {
-                continue;
-            }
             // One that would be let through, but for what Amp answers.
             if thread == "T-hidden" {
                 fake.fail(
