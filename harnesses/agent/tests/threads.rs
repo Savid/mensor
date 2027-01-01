@@ -1,4 +1,4 @@
-//! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p codex-harness -p tty-harness` builds
+//! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p agent-harness -p tty-harness` builds
 //! the tty-harness it runs.
 
 use std::cell::OnceCell;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_codex-harness");
+const BIN: &str = env!("CARGO_BIN_EXE_agent-harness");
 
 struct Session {
     dir: TempDir,
@@ -41,7 +41,7 @@ impl Session {
     /// One of a copy of the harness, whose tty-harness can be exchanged.
     fn linked() -> Session {
         let mut session = Session::new();
-        session.bin = session.dir.path().join("codex-harness");
+        session.bin = session.dir.path().join("agent-harness");
         sh("cp \"$1\" \"$2\"", BIN, &session.bin);
         let real = Path::new(BIN).with_file_name("tty-harness");
         std::os::unix::fs::symlink(real, session.dir.path().join("tty-harness")).unwrap();

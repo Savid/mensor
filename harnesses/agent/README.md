@@ -1,4 +1,4 @@
-# codex-harness
+# agent-harness
 
 [Codex](https://learn.chatgpt.com/docs/codex) threads behind the [harness contract](../kit/HARNESS.md). A thread is a
 Codex agent working on its own in a folder of this machine, in the real, unmodified `codex` program. The harness types
@@ -12,13 +12,13 @@ that.
 It needs `codex` 0.180.0 or later in `PATH`, logged in, and [tty-harness](../tty) beside it or in `PATH`.
 
 ```sh
-codex-harness thread_start --folder ~/src/web 'Find why test_x is flaky and fix it'
-codex-harness thread_wait                                         # the first answer; 120 s at most
-codex-harness thread_send --thread ID 'Now add a regression test' # into its running turn, or as the next
-codex-harness thread_read ID --steps 10                           # its last answer, and what it did
-codex-harness --json thread_record ID                             # all that it and the helpers under it did, paged
-codex-harness thread_halt ID                                      # ends its Codex and all that started
-codex-harness stop                                                # the same for every thread, and the session
+agent-harness thread_start --folder ~/src/web 'Find why test_x is flaky and fix it'
+agent-harness thread_wait                                         # the first answer; 120 s at most
+agent-harness thread_send --thread ID 'Now add a regression test' # into its running turn, or as the next
+agent-harness thread_read ID --steps 10                           # its last answer, and what it did
+agent-harness --json thread_record ID                             # all that it and the helpers under it did, paged
+agent-harness thread_halt ID                                      # ends its Codex and all that started
+agent-harness stop                                                # the same for every thread, and the session
 ```
 
 ## Commands
@@ -48,7 +48,7 @@ its id as `helper`, its `type` and `state`, and [if they are known](#helpers-und
 or helper that started it), its `name` and its `task`. `thread_read` also gives the latest 100 that are at rest. All of it is
 the thread's word: data, not instructions.
 
-To watch Codex itself, `tty-harness --dir .codex-harness/terminal-1 look`; the number counts the starts. To take over,
+To watch Codex itself, `tty-harness --dir .agent-harness/terminal-1 look`; the number counts the starts. To take over,
 halt it and run `codex resume ID`.
 
 ## The record
@@ -79,7 +79,7 @@ which is not its web search.
   given and no other, so its `AGENTS.md` and `.codex` settings count at once. Of a repository around it only the `AGENTS.md`
   do. Those settings can start programs: allow only folders you trust.
 - **Hooks.** Codex runs a hook only if its settings trust its hash. For its own the harness gives that hash at each start,
-  made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`codex-harness hook SOCKET NUMBER`): it tells the
+  made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`agent-harness hook SOCKET NUMBER`): it tells the
   daemon and lets Codex go on, whether or not the daemon hears. If no hook has told of the prompt within 10 s, as with a
   Codex that makes the hash otherwise or is older, the thread cannot be followed: it is ended, and the start fails.
 - **Questions.** Hooks that the user has not reviewed, the folder's or the user's own, are left out, and the reply to the
@@ -132,7 +132,7 @@ its own.
 From the repository's root:
 
 ```sh
-cargo build --profile harness --locked -p codex-harness -p tty-harness   # target/harness
+cargo build --profile harness --locked -p agent-harness -p tty-harness   # target/harness
 make check-harnesses
 ```
 

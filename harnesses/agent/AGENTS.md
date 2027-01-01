@@ -1,4 +1,4 @@
-# codex-harness
+# agent-harness
 
 Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy; stop when a decision might change; bound
 every input and every wait; no `unsafe`, no `unwrap` or `expect` outside tests.

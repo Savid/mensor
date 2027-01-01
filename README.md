@@ -445,7 +445,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [desktop-harness](harnesses/desktop) | Linux and [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
-| [codex-harness](harnesses/codex) | Codex threads, in the real `codex` CLI |
+| [agent-harness](harnesses/agent) | Threads of a coding agent, Codex, in its real CLI |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
 | [mensor-harness](harnesses/mensor) | A mensor deployment of its own: make minds with the hands and models its policy allows, ask them, end them |
 

@@ -1,4 +1,4 @@
-//! codex-harness: Codex threads on this machine, behind the harness contract. A thread runs in the real `codex` program,
+//! agent-harness: Codex threads on this machine, behind the harness contract. A thread runs in the real `codex` program,
 //! in a terminal, as the user would run it with no sandbox and no questions. The harness types to it, and Codex's own
 //! hooks tell what it does and give its answer.
 
@@ -58,7 +58,7 @@ pub struct Codex {
 }
 
 impl Harness for Codex {
-    const NAME: &'static str = "codex-harness";
+    const NAME: &'static str = "agent-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "Codex threads, each the real `codex` program working on its own in a folder of this machine, with all the \
 rights of the user and asking about nothing: start one, follow it up, wait for its answer.";

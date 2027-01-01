@@ -93,7 +93,7 @@ impl Terminal {
 
     /// One request, and its reply. It goes in on standard input, as others can read a program's arguments.
     fn ask(&self, request: &Value, most: Duration) -> Result<Value, String> {
-        let failed = |e: std::io::Error| format!("tty-harness, which codex-harness needs: {e}");
+        let failed = |e: std::io::Error| format!("tty-harness, which agent-harness needs: {e}");
         let mut child = self
             .command()
             .args(["--json", "request", "-"])
