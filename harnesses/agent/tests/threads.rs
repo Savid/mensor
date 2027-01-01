@@ -553,7 +553,7 @@ fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
         s.start("Run sleep 2; echo two");
         let program = Path::new(BIN).with_file_name("tty-harness");
         let script = format!(
-            "#!/bin/sh\ncase \"$*\" in *terminal-1*request*) {broken};; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *terminals/1*request*) {broken};; esac\nexec '{}' \"$@\"\n",
             program.display()
         );
         s.exchange(&script);

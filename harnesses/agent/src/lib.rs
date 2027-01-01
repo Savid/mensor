@@ -48,6 +48,8 @@ const ANSWERS: usize = 10;
 /// How many bytes of a record a reply holds unless told, and the most.
 const PAGE: u64 = 20_000;
 const PAGE_MAX: u64 = 1_000_000;
+/// Where the terminals' sessions are, each in a folder of its own.
+const TERMINALS: &str = "terminals";
 /// Said when a request names a thread that is not here.
 const UNKNOWN: &str = "no such thread of this session: `threads` lists them";
 
@@ -68,6 +70,8 @@ impl Harness for Agents {
     const ABOUT: &'static str = "Codex threads, each the real `codex` program working on its own in a folder of this machine, with all the \
 rights of the user and asking about nothing: start one, follow it up, wait for its answer.";
     const STOPS: &'static str = "End this session, and with it every thread's Codex and all it started. `codex resume` still has the threads.";
+
+    const SCRATCH: &'static [&'static str] = &[TERMINALS];
 
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread's id.", 1, 80);
@@ -277,7 +281,7 @@ impl Agents {
     /// does not take the prompt, all is ended again.
     fn run(&mut self, at: usize, entry: &str) -> Result<Option<Skip>, String> {
         self.terminals += 1;
-        let terminal = Terminal::new(self.dir.join(format!("terminal-{}", self.terminals)));
+        let terminal = Terminal::new((self.dir.join(TERMINALS)).join(self.terminals.to_string()));
         let (agent, folder, argv) = {
             let mut threads = self.desk.threads();
             let thread = &mut threads[at];
