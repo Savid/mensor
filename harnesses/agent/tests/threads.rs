@@ -2,8 +2,9 @@
 //! the tty-harness it runs.
 
 use std::cell::OnceCell;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ struct Session {
     dir: TempDir,
     bin: PathBuf,
     env: Vec<(&'static str, &'static str)>,
+    policy: String,
     /// The first thread's id.
     thread: OnceCell<Value>,
 }
@@ -34,6 +36,7 @@ impl Session {
             dir: TempDir::new().unwrap(),
             bin: BIN.into(),
             env: env.to_vec(),
+            policy: "{}".to_owned(),
             thread: OnceCell::new(),
         }
     }
@@ -73,6 +76,7 @@ impl Session {
         client
             .arg("--dir")
             .arg(self.dir.path().join(".it's a session"))
+            .args(["--policy", &self.policy])
             .args(["--json", "request", &request.to_string()])
             .env("PATH", format!("{}:{path}", fake.display()))
             .envs(self.env.iter().copied());
@@ -80,12 +84,17 @@ impl Session {
     }
 
     fn start(&self, prompt: &str) -> Value {
-        let started = self.ask(
-            "thread_start",
-            json!({"prompt": prompt, "folder": self.folder(), "model": "gpt-x", "effort": "low"}),
-        );
+        let started = self.try_start(prompt);
+        assert_eq!(reason(&started), "done", "{started}");
         let _ = self.thread.set(started["facts"]["thread"].clone());
         started
+    }
+
+    fn try_start(&self, prompt: &str) -> Value {
+        self.ask(
+            "thread_start",
+            json!({"agent": "codex", "prompt": prompt, "folder": self.folder(), "options": ["model=gpt-x", "effort=low"]}),
+        )
     }
 
     fn send(&self, text: &str) -> Value {
@@ -134,7 +143,7 @@ fn detail(reply: &Value) -> &str {
 
 /// The state of the first thread that a wait tells of.
 fn state(reply: &Value) -> &Value {
-    &reply["facts"]["threads"][0]["state"]
+    &reply["facts"]["threads"][0]["state"]["value"]
 }
 
 fn view(reply: &Value) -> &str {
@@ -182,7 +191,7 @@ fn a_halt_ends_what_codex_left_running_and_a_message_goes_on_with_the_thread() {
     assert!(!s.beats());
     let read = s.read();
     assert_eq!(reason(&read), "changed", "{read}");
-    assert_eq!(read["facts"]["state"], "interrupted");
+    assert_eq!(read["facts"]["state"]["value"], "interrupted");
     assert_eq!(read["facts"]["steps"][0]["state"], "unfinished");
 
     let on = s.send("Echo again");
@@ -197,6 +206,7 @@ const BEAT: &str = "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \
 
 impl Session {
     /// The pid of what runs under this session with `mark` in its command line.
+    #[cfg(target_os = "linux")]
     fn pid(&self, mark: &str) -> String {
         let out = Command::new("pgrep").args(["-f", mark]).output().unwrap();
         let folder = self.folder();
@@ -224,6 +234,7 @@ fn sh(script: &str, from: &str, to: &Path) {
     assert!(made.unwrap().success());
 }
 
+#[cfg(target_os = "linux")]
 fn kill(pid: &str) {
     let killed = Command::new("kill").args(["-9", pid]).status().unwrap();
     assert!(killed.success());
@@ -264,33 +275,28 @@ fn a_message_does_not_answer_a_question_of_codex_s() {
 /// Codex shows it as it shows a question, in the row for messages and among those from before.
 #[test]
 fn a_message_that_is_a_numbered_list_is_not_taken_for_one() {
-    let s = Session::new();
-    let prompt = "1. Fix the bug\n2. Add a test";
-    s.start("Echo x");
-    let sent = s.send(prompt);
-    assert_eq!(reason(&sent), "done", "{sent}");
-    s.halt();
-    let on = s.send("Echo on");
-    assert_eq!(reason(&on), "done", "{on}");
-    assert!(view(&s.wait()).ends_with("Echo on"));
+    // At that effort the row for messages begins otherwise, and those from before do not.
+    for env in [&[][..], &[("FAKE_EFFORT", "ultra")]] {
+        let s = Session::with(env);
+        let prompt = "1. Fix the bug\n2. Add a test";
+        s.start("Echo x");
+        let sent = s.send(prompt);
+        assert_eq!(reason(&sent), "done", "{sent}");
+        s.halt();
+        let on = s.send("Echo on");
+        assert_eq!(reason(&on), "done", "{on}");
+        assert!(view(&s.wait()).ends_with("Echo on"));
+    }
 }
 
 #[test]
-fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
+fn a_message_that_is_not_taken_yet_is_said_to_be() {
     let s = Session::new();
     s.start("Hold");
     let sent = s.send("Echo mine");
     assert_eq!(reason(&sent), "changed", "{sent}");
     let done = s.wait();
     assert!(view(&done).ends_with("Echo mine"), "{done}");
-}
-
-#[test]
-fn a_window_that_lags_behind_does_not_fail_a_turn() {
-    let s = Session::new();
-    s.start("Late");
-    let done = s.wait();
-    assert!(view(&done).ends_with("late"), "{done}");
 }
 
 /// As on a busy machine, or a full disk: a client that cannot start is no end of what it asks about.
@@ -320,145 +326,12 @@ fn a_message_goes_into_the_running_turn() {
     assert!(view(&s.wait()).ends_with("heard: the other door"));
 }
 
-#[test]
-fn a_thread_settles_only_once_its_helpers_have() {
-    let s = Session::new();
-    s.start("Delegate");
-    s.until_helpers_work();
-    let done = s.wait();
-    assert_eq!(state(&done), "idle", "{done}");
-    assert!(view(&done).ends_with("delegated"));
-    let read = s.read();
-    let helper = &read["facts"]["helpers"][0];
-    assert_eq!(helper["state"], "idle", "{read}");
-    assert_eq!(read["facts"]["steps"][0]["helper"], helper["helper"]);
-}
-
-/// A helper's report wakes its thread, and no hook tells of that. The answer from before is not the last.
-#[test]
-fn a_helper_s_report_that_wakes_its_thread_is_waited_for() {
-    let s = Session::new();
-    s.start("Wake");
-    s.until_helpers_work();
-    let done = s.wait();
-    assert_eq!(reason(&done), "done", "{done}");
-    assert!(view(&done).ends_with("final"), "{done}");
-    assert!(done["facts"]["threads"][0]["elapsed_s"].as_u64() > Some(10));
-}
-
-/// Codex tells of a helper's start once, and of the end of each of its turns.
-#[test]
-fn a_helper_at_its_second_task_is_waited_for() {
-    let s = Session::new();
-    s.start("Twice");
-    s.until_helpers_work();
-    let early = s.wait_ms(16_000);
-    assert_eq!(reason(&early), "bound", "{early}");
-    assert_eq!(state(&early), "helpers_working");
-}
-
 impl Session {
     /// The helpers under the first thread.
     fn helpers(&self) -> Vec<Value> {
         let read = self.read();
         read["facts"]["helpers"].as_array().unwrap().clone()
     }
-}
-
-/// No hook tells of its end, but the one of the call that interrupts it does. One of its steps is told of after that. One
-/// that names itself goes on to its own end.
-#[test]
-fn a_helper_that_another_interrupts_is_not_waited_for() {
-    for tool in ["interrupt_agent", "stop_agent"] {
-        let s = Session::new();
-        let thread = s.start(&format!("Family {tool}"))["facts"]["thread"].clone();
-        assert_eq!(state(&s.wait()), "idle", "{tool}");
-        let helpers = s.helpers();
-        assert_eq!(helpers[0]["name"], "/root/one");
-        assert_eq!(helpers[0]["under"], thread);
-        assert_eq!(helpers[1]["name"], "/root/one/two");
-        assert_eq!(helpers[1]["under"], helpers[0]["helper"]);
-        let entries = s.record(20_000);
-        assert_eq!(ends(&entries, &helpers[0]["helper"]), ["idle"]);
-        // Its turn may have ended by itself a moment before, which is told after that.
-        let late: &[_] = match tool {
-            "stop_agent" => &["interrupted", "idle"],
-            _ => &["interrupted"],
-        };
-        assert_eq!(ends(&entries, &helpers[1]["helper"]), late);
-        let began = json!({"kind": "turn", "state": "working", "helper": helpers[1]["helper"]});
-        assert_eq!(those(&entries, &began).len(), 1);
-    }
-}
-
-/// Helpers asked for at once can not be told apart, and a call that failed is none's.
-#[test]
-fn who_started_a_helper_is_said_only_if_it_is_sure() {
-    let s = Session::new();
-    let thread = s.start("Pair")["facts"]["thread"].clone();
-    assert_eq!(state(&s.wait()), "idle");
-    s.send("Delegate");
-    s.wait();
-    let helpers = s.helpers();
-    let named: Vec<_> = helpers.iter().map(|a| a["name"].as_str()).collect();
-    let [asks, next, one] = ["/root/asks", "/root/next", "/root/one"].map(Some);
-    assert_eq!(named, [asks, None, None, None, None, next, one]);
-    let under: Vec<_> = helpers.iter().map(|a| &a["under"]).collect();
-    let (by, none) = (&thread, &Value::Null);
-    assert_eq!(under, [by, by, by, none, none, by, by]);
-}
-
-/// With no thread beside this one, a name means one helper, whoever started it.
-#[test]
-fn a_helper_that_one_of_unknown_origin_interrupts_is_not_waited_for() {
-    let s = Session::new();
-    s.start("Apart");
-    let done = s.wait();
-    assert_eq!(state(&done), "idle", "{done}");
-    let helpers = s.helpers();
-    assert_eq!(helpers[1].get("under"), None, "{helpers:#?}");
-    assert_eq!(helpers[3]["state"], "interrupted");
-}
-
-/// It is not known which of its own two the thread means. The one that has the name is of a thread beside it.
-#[test]
-fn an_interrupt_by_name_ends_no_helper_of_another_thread() {
-    let s = Session::new();
-    s.start("Strangers");
-    s.until_helpers_work();
-    let helpers = s.helpers();
-    assert_eq!(helpers[3]["name"], "/root/one", "{helpers:#?}");
-    assert!(helpers.iter().all(|h| h["state"] == "working"));
-}
-
-#[test]
-fn a_helper_that_a_script_starts_after_its_turn_is_not_taken_for_another_s() {
-    let s = Session::new();
-    s.start("Script");
-    s.until_helpers_work();
-    s.send("Slow");
-    s.wait();
-    let helpers = s.helpers();
-    for late in &helpers[1..] {
-        assert_eq!(late.get("under"), None, "{helpers:#?}");
-    }
-    assert_eq!(helpers.len(), 3);
-}
-
-#[test]
-fn a_thread_that_codex_s_window_starts_is_a_helper_under_its_own() {
-    let s = Session::new();
-    let thread = s.start("Beside")["facts"]["thread"].clone();
-    s.until_helpers_work();
-    let done = s.wait();
-    assert_eq!(state(&done), "idle", "{done}");
-    assert!(view(&done).ends_with("started it"));
-    assert_eq!(s.helpers()[0]["name"], "side");
-    let entries = s.record(1000);
-    let replies = those(&entries, &json!({"reply": "SIDE"}));
-    assert_eq!(replies.len(), 1);
-    let whose = json!({"helper": replies[0]["helper"], "under": thread, "task": "the task"});
-    assert_eq!(those(&entries, &whose).len(), 1);
 }
 
 impl Session {
@@ -468,11 +341,11 @@ impl Session {
         loop {
             let page = self.ask(
                 "thread_record",
-                json!({"thread": self.thread.get(), "after": entries.len(), "bytes": bytes}),
+                json!({"thread": self.thread.get(), "from": entries.len() + 1, "bytes": bytes}),
             );
             assert_eq!(reason(&page), "done", "{page}");
             entries.extend(page["facts"]["entries"].as_array().unwrap().iter().cloned());
-            assert_eq!(page["facts"]["next"], entries.len());
+            assert_eq!(page["facts"]["next"], entries.len() + 1);
             if page["facts"]["last"] == entries.len() {
                 return entries;
             }
@@ -506,36 +379,6 @@ fn the_record_holds_every_step_whole_and_in_order() {
     let turns = those(&entries, &json!({"kind": "turn", "state": "idle"}));
     assert_eq!(turns[0]["reply"], "counted");
     assert_eq!(s.record(1), entries);
-}
-
-/// The ends of the turns of `helper`, or of the thread.
-fn ends(entries: &[Value], helper: &Value) -> Vec<String> {
-    let turns = those(entries, &json!({"kind": "turn", "helper": helper}));
-    let states = turns.iter().map(|e| e["state"].as_str().unwrap());
-    states
-        .filter(|s| *s != "working")
-        .map(str::to_owned)
-        .collect()
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn a_turn_is_recorded_to_end_once() {
-    let s = Session::new();
-    s.start("Run sleep 60");
-    s.wait_ms(1000);
-    kill(&s.pid("codex --dangerously"));
-    assert_eq!(state(&s.wait()), "error");
-    assert_eq!(ends(&s.record(20_000), &Value::Null), ["error"]);
-    // Here only a helper under it is cut short.
-    s.send("Delegate");
-    s.until_helpers_work();
-    kill(&s.pid("codex --dangerously"));
-    let failed = s.wait();
-    assert_eq!(state(&failed), "error", "{failed}");
-    let entries = s.record(20_000);
-    assert_eq!(ends(&entries, &Value::Null), ["error", "idle"]);
-    assert_eq!(ends(&entries, &s.helpers()[0]["helper"]), ["interrupted"]);
 }
 
 /// Codex cuts a command's, but not what an MCP server answered. This stand-in cuts nothing.
@@ -589,22 +432,61 @@ fn an_answer_whose_caller_has_gone_is_given_to_the_next() {
     assert!(view(&done).ends_with("two"), "{done}");
 }
 
+/// As on a busy machine.
+#[test]
+fn a_look_that_fails_as_an_agent_starts_is_taken_again() {
+    let s = Session::linked();
+    let (program, asked) = (
+        Path::new(BIN).with_file_name("tty-harness"),
+        s.dir.path().join("asked"),
+    );
+    // The first request starts the agent, and the second is the first look.
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) echo >>'{0}'; [ $(wc -l <'{0}') -eq 2 ] && exit 1;; esac\nexec '{1}' \"$@\"\n",
+        asked.display(),
+        program.display()
+    ));
+    s.start("Echo x");
+    assert!(view(&s.wait()).ends_with("Echo x"));
+}
+
 /// It would work with all its user's rights, and nobody would have its id.
 #[test]
 fn a_start_whose_caller_has_gone_leaves_nothing_at_work() {
-    let s = Session::new();
+    let s = Session::linked();
     s.ask("threads", json!({}));
-    for ms in [100, 400, 700] {
-        let prompt = format!("Run {BEAT} sleep 60");
-        let request = json!({"prompt": prompt, "folder": s.folder()});
-        let mut gone = s.client("thread_start", request).spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(ms));
-        gone.kill().unwrap();
-        gone.wait().unwrap();
-        assert_eq!(view(&s.ask("threads", json!({}))), "no threads", "{ms}");
-        // It may have had the prompt by then, and was ended.
-        assert!(!s.folder().join("beat").exists() || !s.beats());
+    // The prompt is taken before the harness knows that it was entered.
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) asked=$(cat);; *) exec '{0}' \"$@\";; esac\nprintf '%s\\n' \"$asked\" | '{0}' \"$@\"\n\
+         case \"$asked\" in *'\"keys\"'*) sleep 2;; esac\n",
+        Path::new(BIN).with_file_name("tty-harness").display()
+    ));
+    let prompt = format!("Run {BEAT} sleep 60");
+    let request = json!({"agent": "codex", "prompt": prompt, "folder": s.folder()});
+    let mut gone = s.client("thread_start", request).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while !s.folder().join("beat").exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
     }
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    assert_eq!(view(&s.ask("threads", json!({}))), "no threads");
+    assert!(!s.beats());
+}
+
+#[test]
+fn a_start_whose_caller_has_gone_holds_nobody_up() {
+    let s = Session::with(&[("FAKE_START", "30")]);
+    s.ask("threads", json!({}));
+    let request = json!({"agent": "codex", "prompt": "Echo x", "folder": s.folder()});
+    let mut gone = s.client("thread_start", request).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    let began = Instant::now();
+    assert_eq!(view(&s.ask("threads", json!({}))), "no threads");
+    assert!(began.elapsed() < Duration::from_secs(15));
 }
 
 #[test]
@@ -659,9 +541,11 @@ fn a_message_that_was_not_entered_is_no_part_of_the_next() {
              case \"$asked\" in *'\"keys\"'*) exit 1;; esac\nprintf '%s\\n' \"$asked\" | '{0}' \"$@\"\n",
             program.display()
         ));
-        let failed = s.send("Echo one\nmore");
+        // It looks like a question then, and is none.
+        let failed = s.send("1. one\nmore");
         assert_eq!(reason(&failed), "error", "{failed}");
         s.exchange(&format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+        assert_eq!(s.read()["facts"]["state"]["value"], "idle");
         let mut sent = s.send("Echo two");
         if !env.is_empty() {
             // Its keys are not Codex's own, so the message cannot be taken out.
@@ -674,6 +558,27 @@ fn a_message_that_was_not_entered_is_no_part_of_the_next() {
         let prompts = those(&s.record(20_000), &json!({"prompt": "Echo two"})).len();
         assert_eq!(prompts, 1);
     }
+}
+
+#[test]
+fn a_message_of_the_user_s_own_in_the_window_is_left_alone() {
+    let s = Session::new();
+    s.start("Echo x");
+    let done = s.wait();
+    let terminal = &done["facts"]["threads"][0]["terminal"];
+    let type_there = |keys: &str| {
+        let typed = Command::new(Path::new(BIN).with_file_name("tty-harness"))
+            .args(["--dir", terminal.as_str().unwrap(), "--json", "request"])
+            .arg(json!({"cmd": "send", "paste": keys}).to_string())
+            .output()
+            .unwrap();
+        assert!(typed.status.success(), "{typed:?}");
+    };
+    type_there("Echo mine");
+    let sent = s.send("Echo two");
+    assert!(detail(&sent).ends_with("begins: Echo mine"), "{sent}");
+    type_there(" and more");
+    assert!(detail(&s.send("Echo two")).ends_with("begins: Echo mine and more"));
 }
 
 #[test]
@@ -710,16 +615,35 @@ fn many_threads_run_at_once_and_none_of_their_answers_is_lost() {
         let answer = format!("not instructions:\nEcho {number}\n");
         assert_eq!(views.matches(&answer).count(), 1, "{number} in {views}");
     }
+    // Nor does one have to wait until questions are answered.
+    let all = s.ask("threads", json!({}));
+    let mut ids: Vec<_> = (all["facts"]["threads"].as_array().unwrap().iter())
+        .map(|thread| &thread["thread"])
+        .collect();
+    let last = ids.pop().unwrap();
+    for id in &ids {
+        s.ask("thread_send", json!({"thread": id, "text": "Ask"}));
+    }
+    s.ask(
+        "thread_send",
+        json!({"thread": last, "text": "Run sleep 1; echo late"}),
+    );
+    let done = s.ask("thread_wait", json!({"threads": [last]}));
+    assert!(view(&done).ends_with("late"), "{done}");
+    s.ask("thread_send", json!({"thread": last, "text": "Echo on"}));
+    std::thread::sleep(Duration::from_secs(1));
+    let done = s.wait();
+    assert!(view(&done).ends_with("Echo on"), "{done}");
 }
 
 #[test]
 fn a_halt_ends_helpers() {
     let s = Session::new();
-    s.start("Delegate");
+    s.start("Delegate 60");
     s.until_helpers_work();
     s.halt();
     let read = s.read();
-    assert_eq!(read["facts"]["state"], "interrupted", "{read}");
+    assert_eq!(read["facts"]["state"]["value"], "interrupted", "{read}");
     assert_eq!(read["facts"]["helpers"][0]["state"], "interrupted");
 }
 
@@ -730,8 +654,8 @@ fn a_wait_tells_of_every_thread_and_a_halt_ends_them_all() {
     let quick = s.start("Echo quick");
     let first = s.wait();
     let threads = &first["facts"]["threads"];
-    assert_eq!(threads[0]["state"], "working", "{first}");
-    assert_eq!(threads[1]["state"], "idle");
+    assert_eq!(threads[0]["state"]["value"], "working", "{first}");
+    assert_eq!(threads[1]["state"]["value"], "idle");
     assert!(view(&first).ends_with("Echo quick"));
     // An answer is given once, and only by its name can a thread be sent to.
     let again = s.ask(
@@ -777,6 +701,196 @@ fn a_hook_with_nobody_to_tell_is_silent_and_succeeds() {
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
 }
 
+impl Session {
+    /// What is asked, once a wait has told of it: its id, and all of it.
+    fn asked(&self) -> (Value, Value) {
+        let told = self.wait();
+        assert_eq!(reason(&told), "changed", "{told}");
+        assert_eq!(state(&told), "asks");
+        let open = told["facts"]["threads"][0]["questions"][0].clone();
+        (open["question"].clone(), open)
+    }
+
+    /// What a wait tells once nothing is asked any more: until then each tells of the question.
+    fn past_question(&self) -> Value {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let told = self.wait();
+            if state(&told) != "asks" {
+                return told;
+            }
+            assert!(Instant::now() < until, "{told}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn answer(&self, question: &Value, answers: &[&str]) -> Value {
+        self.ask(
+            "thread_answer",
+            json!({"question": question, "answers": answers}),
+        )
+    }
+}
+
+#[test]
+fn a_question_ends_every_wait_and_its_answer_reaches_who_asked() {
+    let s = Session::new();
+    s.start("Ask");
+    let (id, asked) = s.asked();
+    let choices =
+        json!([{"label": "red", "about": "as before"}, {"label": "blue", "about": "as asked"}]);
+    assert_eq!(
+        asked["asks"],
+        json!([{"kind": "choice", "text": "Which color?", "choices": choices}, {"kind": "text", "text": "And why?"}])
+    );
+    assert_eq!(s.asked().0, id);
+    // A message is no answer, and one answer too few is none.
+    let sent = s.send("blue");
+    assert_eq!(reason(&sent), "refused", "{sent}");
+    assert!(detail(&sent).contains(id.as_str().unwrap()));
+    assert_eq!(reason(&s.answer(&id, &["blue"])), "refused");
+    let answered = s.answer(&id, &["blue", "It's \"calm\""]);
+    assert_eq!(reason(&answered), "done", "{answered}");
+    let done = s.wait();
+    assert!(
+        view(&done).contains("Which color? blue\nAnd why? It's \"calm\""),
+        "{done}"
+    );
+    let late = s.answer(&id, &["red", "x"]);
+    assert!(detail(&late).ends_with("answered already"), "{late}");
+    let entries = s.record(20_000);
+    let asked = those(&entries, &json!({"kind": "question", "question": id}));
+    let states: Vec<_> = asked.iter().map(|entry| &entry["state"]).collect();
+    assert_eq!(states, ["open", "answered"]);
+    assert_eq!(asked[1]["answers"][0], "blue");
+}
+
+/// The caller may hold on to the id of one that it did not answer.
+#[test]
+fn an_answer_reaches_no_question_of_a_later_daemon() {
+    let s = Session::new();
+    s.start("Ask");
+    let (stale, _) = s.asked();
+    s.ask("stop", json!({}));
+    s.start("Ask");
+    let (open, _) = s.asked();
+    let sent = s.answer(&stale, &["red", "yes"]);
+    assert_eq!(reason(&sent), "refused", "{sent}");
+    assert_eq!(s.asked().0, open);
+}
+
+#[test]
+fn a_helper_s_question_is_its_own_and_may_be_left_without_an_answer() {
+    let s = Session::new();
+    s.start("Child");
+    let (id, asked) = s.asked();
+    assert_eq!(asked["helper"], s.helpers()[0]["helper"]);
+    s.ask("thread_answer", json!({"question": id, "why": "not now"}));
+    s.wait();
+    let entries = s.record(20_000);
+    let replies = entries.iter().filter_map(|entry| entry["reply"].as_str());
+    assert!(
+        replies
+            .clone()
+            .any(|reply| reply.contains("there is no answer: not now")),
+        "{entries:#?}"
+    );
+}
+
+/// Nobody has to ask for anything meanwhile.
+#[test]
+fn a_question_that_nobody_answers_in_time_is_let_go() {
+    let mut s = Session::new();
+    s.policy = json!({"answer_s": 2}).to_string();
+    s.start("Ask");
+    let (id, _) = s.asked();
+    let done = s.past_question();
+    assert!(
+        view(&done).contains("nobody answered it within 2 s"),
+        "{done}"
+    );
+    let late = s.answer(&id, &["red", "x"]);
+    assert_eq!(reason(&late), "refused");
+    assert!(detail(&late).ends_with("within 2 s"), "{late}");
+}
+
+#[test]
+fn a_question_ends_with_who_asked_it() {
+    let s = Session::new();
+    s.start("Esc");
+    let (id, _) = s.asked();
+    assert_eq!(state(&s.past_question()), "error");
+    let late = s.answer(&id, &["red"]);
+    assert!(detail(&late).ends_with("not asked any more"), "{late}");
+    s.send("Ask");
+    let (id, _) = s.asked();
+    assert_eq!(reason(&s.halt()), "done");
+    assert_eq!(s.read()["facts"]["state"]["value"], "interrupted");
+    let late = s.answer(&id, &["red", "x"]);
+    assert!(detail(&late).ends_with("halted"), "{late}");
+}
+
+/// Codex would ask in its window otherwise, where nobody is.
+#[test]
+fn a_question_with_no_harness_to_hear_it_has_no_answer() {
+    let said = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "request_user_input",
+        "tool_input": {"questions": [{"question": "Which?"}]},
+    });
+    let mut hook = Command::new(BIN)
+        .args(["hook", "/nowhere/hooks", "1", "codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = hook.stdin.take().unwrap();
+    stdin.write_all(said.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let out = hook.wait_with_output().unwrap();
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success());
+    assert_eq!(printed["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn an_agent_says_what_it_takes_and_nothing_else_is_passed_on() {
+    let s = Session::new();
+    let agents = s.ask("agents", json!({}));
+    let codex = &agents["facts"]["agents"][0];
+    assert_eq!(codex["agent"], "codex", "{agents}");
+    assert_eq!(codex["options"][1]["name"], "effort");
+    let started = s.ask(
+        "thread_start",
+        json!({"agent": "codex", "prompt": "Echo x", "folder": s.folder(), "options": ["effort=huge"]}),
+    );
+    assert_eq!(reason(&started), "refused", "{started}");
+    let started = s.start("Echo x");
+    let options = json!({"model": "gpt-x", "effort": "low"});
+    assert_eq!(started["facts"]["options"], options);
+}
+
+#[test]
+fn a_policy_names_agents_there_are() {
+    let mut s = Session::new();
+    s.policy = json!({"agents": ["another"]}).to_string();
+    assert!(detail(&s.ask("agents", json!({}))).contains("another"));
+}
+
+#[test]
+fn a_state_says_whether_it_was_seen_just_now() {
+    let s = Session::new();
+    s.start("Echo x");
+    let done = s.wait();
+    assert_eq!(done["facts"]["threads"][0]["state"]["source"], "seen");
+    let listed = s.ask("threads", json!({}));
+    let state = &listed["facts"]["threads"][0]["state"];
+    assert_eq!(
+        (&state["source"], &state["value"]),
+        (&json!("remembered"), &json!("idle"))
+    );
+}
+
 /// Codex saves the answers to its questions among the user's settings, but for going on without new hooks.
 #[test]
 fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() {
@@ -785,7 +899,7 @@ fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() 
     assert_eq!(started["facts"]["hooks_left_out"], true, "{started}");
     assert!(view(&s.wait()).ends_with("Echo x"));
     let s = Session::with(&[("FAKE_QUESTION", "1")]);
-    let asked = s.start("Echo x");
+    let asked = s.try_start("Echo x");
     assert_eq!(reason(&asked), "error", "{asked}");
     assert!(detail(&asked).contains("1. Sign in") && detail(&asked).ends_with("it was ended"));
 }
@@ -795,7 +909,7 @@ fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() 
 fn a_message_that_codex_takes_as_a_command_is_refused() {
     let s = Session::new();
     for text in ["!touch made", "  /quit"] {
-        assert_eq!(reason(&s.start(text)), "refused");
+        assert_eq!(reason(&s.try_start(text)), "refused");
     }
 }
 
@@ -821,7 +935,7 @@ fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() 
 #[test]
 fn codex_that_cannot_be_followed_is_ended() {
     let mute = Session::with(&[("FAKE_HOOKS", "none")]);
-    let reply = mute.start("Echo x");
+    let reply = mute.try_start("Echo x");
     assert_eq!(reason(&reply), "error");
     assert!(
         detail(&reply).contains("none of this harness's hooks")
@@ -835,7 +949,7 @@ impl Session {
         let until = Instant::now() + Duration::from_secs(15);
         loop {
             let read = self.read();
-            if read["facts"]["state"] == "helpers_working" {
+            if read["facts"]["state"]["value"] == "helpers_working" {
                 return;
             }
             assert!(Instant::now() < until, "{read}");

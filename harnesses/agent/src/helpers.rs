@@ -218,7 +218,8 @@ impl Helpers {
     }
 
     /// The helper at work that `who`, or the thread, names `target`, if that can be no other. A thread beside this one has
-    /// names of its own, which may be the same: once there is one, a name counts only where the session is sure.
+    /// names of its own, which may be the same: once there is one, a name counts only where the session is sure, so one of
+    /// this thread's own whose starter is not known holds it too.
     fn named(&self, agent: &dyn Agent, who: Option<&str>, target: &str) -> Option<String> {
         let caller = match who {
             Some(id) => Some(self.list.iter().find(|helper| helper.id == id)?),

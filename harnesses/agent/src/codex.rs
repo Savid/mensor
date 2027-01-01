@@ -1,10 +1,13 @@
 //! Codex: its command line and settings, its [hooks](https://learn.chatgpt.com/docs/hooks.md), what its window shows, and
 //! how it takes a message.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agent::{About, Agent, Did, Event, Heard, Shown, Skip, Start};
+use crate::agent::{About, Agent, Did, Event, Heard, Setting, Shown, Skip, Start};
+use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
 
@@ -17,8 +20,13 @@ const HOOKS: [(&str, &str); 6] = [
     ("SubagentStart", "subagent_start"),
     ("SubagentStop", "subagent_stop"),
 ];
-/// How long Codex waits for a hook at most, in seconds.
+/// How long Codex waits for a hook at most, in seconds, and for one that is held, past the time for an answer.
 const HOOK_S: u64 = 5;
+const HELD_S: u64 = 60;
+/// What the row for messages begins with: the second at the effort `ultra`, which may change as it runs.
+const MARKS: [char; 2] = ['›', '»'];
+/// Its tools to ask its user: one that the call waits for, and one whose answer Codex would hand over later, as a message.
+const ASK: [&str; 2] = ["request_user_input", "request_user_input_async"];
 /// The tool of Codex's window that starts a thread beside this one, in the same Codex.
 const THREAD: &str = "mcp__codex_tui__create_thread";
 /// Its question about hooks that its user has not reviewed.
@@ -30,22 +38,38 @@ const REVIEW: Skip = Skip {
 The user can review them by running `codex` there.",
 };
 
+pub(crate) const ABOUT: About = About {
+    name: "codex",
+    title: "Codex",
+    needs: "Codex 0.180.0 or later",
+    // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
+    clear: ("\\x15", 2000),
+    options: &[
+        Setting {
+            name: "model",
+            about: "The model, such as gpt-6-sol.",
+            values: &[],
+        },
+        Setting {
+            name: "effort",
+            about: "How hard the model reasons, if it supports that level.",
+            values: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        },
+    ],
+    asks: &[Kind::Choice, Kind::Text],
+};
+
 #[derive(Debug)]
 pub(crate) struct Codex;
 
 impl Agent for Codex {
     fn about(&self) -> &'static About {
-        &About {
-            name: "Codex",
-            needs: "Codex 0.180.0 or later",
-            // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
-            clear: ("\\x15", 2000),
-        }
+        &ABOUT
     }
 
     /// Its settings count for this start only; all others are the user's.
-    fn launch(&self, thread: &Thread, hook: &str) -> Vec<String> {
-        let mut settings = hooks(hook);
+    fn launch(&self, thread: &Thread, hook: &str, held: Duration) -> Vec<String> {
+        let mut settings = hooks(hook, held);
         // What `screen` reads.
         settings.push("tui.terminal_title=[\"activity\",\"run-state\"]".to_owned());
         // As Codex would ask of a repository it does not know, and save the answer among the user's settings.
@@ -55,7 +79,7 @@ impl Agent for Codex {
         ));
         // Nobody is there to answer whether to update.
         settings.push("check_for_update_on_startup=false".to_owned());
-        if let Some(effort) = &thread.effort {
+        if let Some(effort) = thread.options.get("effort") {
             settings.push(format!("model_reasoning_effort={}", json!(effort)));
         }
         // With a server that Codex shares among its sessions, a halt would end others' work, or not end all of this one's.
@@ -66,7 +90,7 @@ impl Agent for Codex {
         ]
         .map(str::to_owned)
         .into();
-        if let Some(model) = &thread.model {
+        if let Some(model) = thread.options.get("model") {
             argv.push(format!("--model={model}"));
         }
         for setting in settings {
@@ -104,7 +128,8 @@ impl Agent for Codex {
     fn row<'a>(&self, screen: &'a Screen) -> &'a str {
         // Messages from before begin so too.
         let mut rows = screen.text.lines().map(str::trim);
-        rows.rfind(|row| row.starts_with('›')).unwrap_or_default()
+        let row = rows.rfind(|row| row.starts_with(MARKS)).unwrap_or_default();
+        row.trim_start_matches(MARKS).trim_start()
     }
 
     fn hear(&self, mut said: Value) -> Option<Heard> {
@@ -116,6 +141,7 @@ impl Agent for Codex {
         let event = match hook.as_str() {
             "UserPromptSubmit" => Event::Prompt(text("prompt")),
             "SubagentStart" => Event::Starts,
+            "PreToolUse" if let Some(asks) = asks(&tool, &input) => Event::Asks(asks),
             "PreToolUse" => {
                 let starts = is(&tool, "spawn_agent").then(|| start(&id, &input, &Value::Null));
                 if input["message"].as_str().is_some_and(encrypted) {
@@ -150,25 +176,52 @@ impl Agent for Codex {
         })
     }
 
+    /// Codex's hook cannot answer its tool. But it can refuse the call, and the model is given why.
+    fn deliver(&self, said: &Value, answer: &Answer) -> String {
+        let why = match answer {
+            Ok(answers) => {
+                let asked = asks(ASK[0], &said["tool_input"]).unwrap_or_default();
+                let answers = asked.iter().zip(answers);
+                let answers = answers.map(|(asked, answer)| format!("\n{} {answer}", asked.text));
+                format!(
+                    "this is no error, it was answered:{}",
+                    answers.collect::<String>()
+                )
+            }
+            Err(why) => format!("there is no answer: {why}"),
+        };
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": why,
+        }})
+        .to_string()
+    }
+
     /// A name is a path, and a short one goes on from the caller's.
     fn helper_name(&self, caller: Option<&str>, target: &str) -> String {
         format!("{}/{target}", caller.unwrap_or("/root"))
     }
 }
 
-/// Codex's settings to run `command` at each hook. It runs only a hook whose hash its settings trust, so they hold the hash
-/// of this one, as Codex 0.180 makes it. Were it made otherwise, no hook would run.
-fn hooks(command: &str) -> Vec<String> {
+/// Codex's settings to run `command` at each hook, which may be held for `held` before a tool call. It runs only a hook
+/// whose hash its settings trust, so they hold the hash of this one, as Codex 0.180 makes it. Were it made otherwise, no
+/// hook would run.
+fn hooks(command: &str, held: Duration) -> Vec<String> {
     let mut settings = Vec::new();
     let mut trust = Vec::new();
     for (event, label) in HOOKS {
+        let timeout = match event {
+            "PreToolUse" => held.as_secs() + HELD_S,
+            _ => HOOK_S,
+        };
         let hook =
-            json!({"type": "command", "command": command, "timeout": HOOK_S, "async": false});
+            json!({"type": "command", "command": command, "timeout": timeout, "async": false});
         // serde_json writes an object's keys in order, as Codex does before it hashes.
         let known = json!({"event_name": label, "hooks": [hook]}).to_string();
         let hash = Sha256::digest(known.as_bytes());
         settings.push(format!(
-            "hooks.{event}=[{{hooks=[{{type=\"command\",command={},timeout={HOOK_S}}}]}}]",
+            "hooks.{event}=[{{hooks=[{{type=\"command\",command={},timeout={timeout}}}]}}]",
             json!(command)
         ));
         trust.push(format!(
@@ -184,7 +237,7 @@ fn options(text: &str) -> bool {
     // The one that Enter takes begins as that row does, and is the last to do so: messages from before do too.
     let rows: Vec<&str> = text.lines().map(str::trim_start).collect();
     let options = || {
-        let at = rows.iter().rposition(|row| row.starts_with('›'))?;
+        let at = rows.iter().rposition(|row| row.starts_with(MARKS))?;
         let (number, _) = rows[at].strip_prefix("› ")?.split_once(". ")?;
         let number: usize = number.parse().ok()?;
         let is = |row: &&str, number: usize| row.starts_with(&format!("{number}. "));
@@ -193,6 +246,35 @@ fn options(text: &str) -> bool {
         Some(next || before)
     };
     options() == Some(true)
+}
+
+/// What a call of `tool` asks the user, if it does.
+fn asks(tool: &str, input: &Value) -> Option<Vec<Question>> {
+    let asked = input["questions"]
+        .as_array()
+        .filter(|_| ASK.iter().any(|name| is(tool, name)))?;
+    let choice = |option: &Value| Choice {
+        label: text(option, "label")
+            .or(option.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        about: text(option, "description").unwrap_or_default(),
+    };
+    let asked = asked.iter().map(|asked| {
+        let choices = asked["options"].as_array().into_iter().flatten();
+        let choices: Vec<_> = choices.map(choice).collect();
+        Question {
+            kind: if choices.is_empty() {
+                Kind::Text
+            } else {
+                Kind::Choice
+            },
+            text: text(asked, "question")
+                .or(text(asked, "title"))
+                .unwrap_or_default(),
+            choices,
+        }
+    });
+    Some(asked.collect()).filter(|asked: &Vec<_>| !asked.is_empty())
 }
 
 /// What the call `id` of `tool` did to a helper, by its `answer`. A call that failed has none.

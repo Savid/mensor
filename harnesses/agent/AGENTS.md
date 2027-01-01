@@ -4,17 +4,22 @@ Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy; stop w
 every input and every wait; no `unsafe`, no `unwrap` or `expect` outside tests.
 
 What holds for one agent only, its program's name too, is in its adapter: the trait `Agent` in `src/agent.rs`, which has
-nothing that no agent uses yet. The commands and their descriptions still speak of Codex, the only one.
+nothing that no agent uses yet. The commands, their descriptions and facts name no agent.
 
 An agent is told by keys and read by its hooks. Its own files are not read: Codex says that their form may change. The
 screen is read only for what no hook tells: that the agent is ready, that a turn ended without an answer, that a helper's
-report started none, and that it asks its user something. Never read an answer off the screen, and never give one there
+report started none, that it asks its user something, and whether the row for messages is empty. Never read an answer off the screen, and never give one there
 that the agent would save among the user's settings.
 
 Who started a helper, and its name, are said only where the hooks leave no other possibility. Never guess them, by time or
 order either.
 
-The hooks only tell. They print nothing, succeed always, and are the only ones whose trust is given.
+The hooks only tell. They print nothing, succeed always, and are the only ones whose trust is given. But one that asks
+something is held, and prints the answer. Whatever goes wrong with it, it prints that there is none: never approve, and
+never leave a question to a window where nobody is.
+
+What a thread does follows from its hooks and from looks at its window, at the time of each: that is decided in
+`src/thread.rs`, and tested there without a terminal. `tests/threads.rs` is for what only the built programs show.
 
 | File | What |
 |---|---|
@@ -23,6 +28,7 @@ The hooks only tell. They print nothing, succeed always, and are the only ones w
 | `src/codex.rs` | Codex: its command line, settings and trust, its hooks, its window, its tools for helpers |
 | `src/hooks.rs` | The program an agent runs at each hook, and the daemon's side that hears it |
 | `src/thread.rs` | One thread, as its hooks tell of it |
+| `src/questions.rs` | What is asked, and the hooks that wait for an answer |
 | `src/record.rs` | The numbered entries of all that a thread and its helpers did |
 | `src/helpers.rs` | The helpers under a thread, and which call started which |
 | `src/terminal.rs` | The tty-harness session that a thread's agent runs in |

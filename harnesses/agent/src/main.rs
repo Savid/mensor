@@ -6,7 +6,7 @@
 fn main() {
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|arg| arg == "hook") {
-        agent_harness::hooks::tell(args.next(), args.next());
+        agent_harness::hooks::tell(args);
     } else {
         std::process::exit(harness_kit::cli::main::<agent_harness::Agents>());
     }

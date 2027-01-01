@@ -2,6 +2,7 @@
 //! window says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
 
 use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -9,15 +10,22 @@ use harness_kit::reply::{cap, clip};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Did, Event, Heard, Start};
+use crate::agent::{Agent, Did, Event, Heard, Options, Shown, Start};
 use crate::helpers::{Helper, Helpers};
+use crate::questions::{Answer, Open, Questions};
 use crate::record::Record;
-use crate::terminal::Terminal;
+use crate::terminal::{Screen, Terminal};
 
 /// The most bytes of a step's input or result, where a few steps are told of.
 pub(crate) const CUT: usize = 300;
 /// The most characters of a text in the record.
 const WHOLE: usize = 30_000;
+/// What became of a question that was open then.
+const ITS_TURN_ENDED: &str = "the turn it was asked in has ended";
+/// How often its window is looked at, and how long its hooks may be behind that.
+pub(crate) const WATCH: Duration = Duration::from_secs(3);
+/// How long a helper's report may take to wake the thread it is for.
+const REPORT: Duration = Duration::from_secs(10);
 /// The most of a turn's last steps that are kept beside the record.
 pub(crate) const STEPS: usize = 50;
 
@@ -82,24 +90,31 @@ pub(crate) struct Thread {
     /// The agent's id for it; empty until its first hook.
     pub(crate) id: String,
     pub(crate) folder: PathBuf,
-    pub(crate) model: Option<String>,
-    pub(crate) effort: Option<String>,
+    pub(crate) options: Options,
     /// Where its agent runs, while it does.
     pub(crate) terminal: Option<Terminal>,
     pub(crate) state: State,
     /// A message was typed that it has not taken yet.
     pub(crate) typed: bool,
-    /// The empty row for messages, if what was pasted there may not have been entered.
-    pub(crate) draft: Option<String>,
+    /// What was pasted in the row for messages may not have been entered, and still stand there.
+    pub(crate) draft: bool,
+    /// The row of its window for messages, as it is when none stands there.
+    pub(crate) empty: String,
     /// The caller has been given how its turn ended.
     pub(crate) told: bool,
     /// Since when its window has said other than its hooks, which have told nothing since.
-    pub(crate) doubted: Option<Instant>,
+    doubted: Option<Instant>,
     /// The answer, once its turn is over.
     pub(crate) reply: String,
     /// Why there is none.
     pub(crate) error: String,
     pub(crate) steps: VecDeque<Step>,
+    /// What it and its helpers ask by a hook.
+    pub(crate) questions: Questions,
+    /// What its window showed when it was last looked at, if it asks something there.
+    pub(crate) window: Option<String>,
+    /// When a hook or its window last told of it.
+    pub(crate) seen_at: Instant,
     /// Why that could not be looked at last, if it could not.
     pub(crate) unseen: Option<String>,
     /// That terminal's number, which the hooks of its agent give.
@@ -118,22 +133,25 @@ impl Thread {
     pub(crate) fn new(
         agent: &'static dyn Agent,
         folder: PathBuf,
-        model: Option<String>,
-        effort: Option<String>,
+        options: Options,
+        questions: Questions,
         record: Record,
     ) -> Thread {
         Thread {
             agent,
             id: String::new(),
             folder,
-            model,
-            effort,
+            options,
+            questions,
+            window: None,
             terminal: None,
+            seen_at: Instant::now(),
             unseen: None,
             number: 0,
             state: State::Starting,
             typed: false,
-            draft: None,
+            draft: false,
+            empty: String::new(),
             told: false,
             doubted: None,
             reply: String::new(),
@@ -165,6 +183,7 @@ impl Thread {
     /// Its state in a word.
     pub(crate) fn word(&self) -> &'static str {
         match self.state {
+            _ if self.window.is_some() || !self.questions.open.is_empty() => "asks",
             State::Starting | State::Working => self.state.word(),
             _ if self.typed => "working",
             _ if !self.settled() => "helpers_working",
@@ -177,9 +196,46 @@ impl Thread {
         self.took.unwrap_or_else(|| self.began.elapsed())
     }
 
-    /// Takes what a hook in its window says.
-    pub(crate) fn hear(&mut self, heard: Heard) {
+    /// Whether its window says other than its hooks, and it is not yet sure which holds.
+    pub(crate) fn doubts(&self) -> bool {
+        self.doubted.is_some() && self.window.is_none()
+    }
+
+    /// Takes what its window shows `now`, for what no hook tells: that its turn has ended with no answer, that a helper's
+    /// report started none, or that it asks its user something there.
+    pub(crate) fn seen(&mut self, screen: &Screen, now: Instant) {
+        self.seen_at = now;
+        let shown = self.agent.screen(screen, self.draft);
+        let ready = matches!(shown, Shown::Ready);
+        // While the window says that it works, it may have been woken: no hook tells of that before its first step.
+        if ready
+            && matches!(&self.reports, Some((_, since)) if now.duration_since(*since) >= REPORT)
+        {
+            self.reports = None;
+        }
+        self.window = None;
+        if !(shown.asks() || ready && self.open()) {
+            self.doubted = None;
+            return;
+        }
+        // The hooks may be a moment behind the window.
+        if now.duration_since(*self.doubted.get_or_insert(now)) < WATCH {
+            return;
+        }
+        if shown.asks() {
+            self.window = Some(screen.end().to_owned());
+        } else {
+            // As when it was interrupted, or could not reach its model.
+            self.doubted = None;
+            self.fail(screen.end().to_owned(), now);
+        }
+    }
+
+    /// Takes what `hook` in its window says `now`.
+    pub(crate) fn hear(&mut self, heard: Heard, hook: UnixStream, now: Instant) {
+        self.seen_at = now;
         self.doubted = None;
+        self.window = None;
         let Heard {
             session,
             helper,
@@ -217,11 +273,13 @@ impl Thread {
                 self.work();
                 self.reply.clear();
                 self.steps.clear();
-                self.began = Instant::now();
+                self.began = now;
             }
             self.note(None, began);
-        } else if matches!(event, Event::Step { .. } | Event::Over { .. })
-            && self.state != State::Working
+        } else if matches!(
+            event,
+            Event::Step { .. } | Event::Asks(_) | Event::Over { .. }
+        ) && self.state != State::Working
         {
             // It works again of its own, as after a helper's report.
             self.work();
@@ -241,20 +299,74 @@ impl Thread {
                 result,
                 did,
             } => self.stepped(who, &by, &id, &tool, &result, did),
+            Event::Asks(mut questions) => {
+                for one in &mut questions {
+                    one.text = whole(&one.text);
+                    for choice in &mut one.choices {
+                        choice.label = whole(&choice.label);
+                        choice.about = whole(&choice.about);
+                    }
+                }
+                let open = self.questions.add(self.number, who, questions, hook, now);
+                let mut entry = open.facts();
+                entry["kind"] = json!("question");
+                entry["state"] = json!("open");
+                self.record.add(entry);
+            }
             Event::Over { reply, reports } => {
                 self.helpers.over(&by);
                 if let Some(id) = who {
                     self.rest(id, State::Idle, &reply);
                     if reports {
-                        self.reports = Some((id.to_owned(), Instant::now()));
+                        self.reports = Some((id.to_owned(), now));
                     }
                 } else {
                     self.reply = reply;
-                    self.over(State::Idle);
+                    self.over(State::Idle, now);
                 }
             }
         }
         self.introduce();
+    }
+
+    /// Answers the question `id`, or says why that cannot be.
+    pub(crate) fn answer(&mut self, id: &str, answer: &Answer) -> Result<(), String> {
+        let open = self.questions.answer(id, answer)?;
+        self.closed(&open, answer);
+        Ok(())
+    }
+
+    /// Closes the questions whose time is up `now`, or that are not asked any more: whether there were any.
+    pub(crate) fn lapse(&mut self, now: Instant) -> bool {
+        let lapsed = self.questions.lapse(now);
+        for (open, why) in &lapsed {
+            self.closed(open, &Err(why.clone()));
+        }
+        !lapsed.is_empty()
+    }
+
+    /// Closes the questions that `which` picks. Their hooks wait on until they are dropped.
+    pub(crate) fn withdraw(&mut self, which: impl Fn(&Open) -> bool, why: &str) -> Vec<Open> {
+        let closed = self.questions.close(which, why);
+        for open in &closed {
+            self.closed(open, &Err(why.to_owned()));
+        }
+        closed
+    }
+
+    fn closed(&mut self, open: &Open, answer: &Answer) {
+        let mut entry = json!({"kind": "question", "question": open.id});
+        match answer {
+            Ok(answers) => {
+                entry["state"] = json!("answered");
+                entry["answers"] = json!(answers);
+            }
+            Err(why) => {
+                entry["state"] = json!("unanswered");
+                entry["why"] = json!(why);
+            }
+        }
+        self.note(open.helper.as_deref(), entry);
     }
 
     /// Takes that a step begins, `who`'s if a helper's: `by` names it or the thread.
@@ -345,6 +457,7 @@ impl Thread {
             return;
         };
         helper.state = state;
+        self.withdraw(|open| open.helper.as_deref() == Some(id), ITS_TURN_ENDED);
         let mut entry = json!({"kind": "turn", "state": state.word()});
         if state == State::Idle {
             entry["reply"] = json!(whole(reply));
@@ -363,15 +476,16 @@ impl Thread {
     }
 
     /// Its turn has ended with no answer.
-    pub(crate) fn fail(&mut self, why: String) {
+    fn fail(&mut self, why: String, now: Instant) {
         self.typed = false;
         self.reply.clear();
         self.error = why;
-        self.over(State::Error);
+        self.over(State::Error, now);
     }
 
     /// It has come to rest so, and with it its turn, if that was not over.
-    fn over(&mut self, state: State) {
+    fn over(&mut self, state: State, now: Instant) {
+        self.withdraw(|open| open.helper.is_none(), ITS_TURN_ENDED);
         let mut entry = json!({"kind": "turn", "state": state.word()});
         match state {
             State::Idle => entry["reply"] = json!(whole(&self.reply)),
@@ -386,7 +500,7 @@ impl Thread {
         }
         self.state = state;
         self.told = false;
-        self.took.get_or_insert(self.began.elapsed());
+        self.took.get_or_insert(now.duration_since(self.began));
         // A helper's may go on.
         self.unfinished(|step| step.helper.is_none());
     }
@@ -398,13 +512,15 @@ impl Thread {
         }
     }
 
-    /// Its agent has ended, and all that ran under it, `why` if not by a halt: whether that cut something short.
-    pub(crate) fn ended(&mut self, why: Option<String>) -> bool {
+    /// Its agent has ended `now`, and all that ran under it, `why` if not by a halt: whether that cut something short.
+    pub(crate) fn ended(&mut self, why: Option<String>, now: Instant) -> bool {
         let (open, cut) = (self.open(), !self.settled());
+        self.seen_at = now;
         self.terminal = None;
         self.unseen = None;
+        self.window = None;
         self.typed = false;
-        self.draft = None;
+        self.draft = false;
         self.doubted = None;
         self.reports = None;
         let working: Vec<_> = self.working().map(|helper| helper.id.clone()).collect();
@@ -414,11 +530,11 @@ impl Thread {
         self.helpers.end();
         match why {
             _ if !cut => {}
-            None => self.over(State::Interrupted),
-            Some(why) if open => self.fail(why),
+            None => self.over(State::Interrupted, now),
+            Some(why) if open => self.fail(why, now),
             Some(why) => {
                 self.error = why;
-                self.over(State::Error);
+                self.over(State::Error, now);
             }
         }
         cut
@@ -448,3 +564,6 @@ fn end(text: &str) -> String {
     let cut = if from > 0 { "… " } else { "" };
     format!("{cut}{}", &text[from..])
 }
+
+#[cfg(test)]
+mod tests;
