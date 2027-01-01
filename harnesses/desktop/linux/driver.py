@@ -372,21 +372,11 @@ def chord(name):
 
 def unchanged(now, expected, field):
     """Whether the keyboard's surroundings are as observed, but for a blinking caret."""
-    from PIL import ImageChops
     if now.size != expected.size:
         return False
     if field and field.bounds:
         now, expected = now.crop(field.bounds), expected.crop(field.bounds)
-    delta = ImageChops.difference(now, expected)
-    box = delta.getbbox()
-    if box is None:
-        return True
-    if box[2] - box[0] > 24 or box[3] - box[1] > 64:
-        return False
-    # A caret fills its bounds. Another letter, or a marker that moved, does not.
-    red, green, blue = delta.crop(box).split()
-    changed = ImageChops.lighter(red, ImageChops.lighter(green, blue)).histogram()
-    return sum(changed[1:]) >= .85 * sum(changed)
+    return targets["only_a_caret"](expected, now, 24, range(65))
 
 
 class TargetChanged(ValueError):

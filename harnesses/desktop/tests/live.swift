@@ -1,5 +1,6 @@
 // A window with one line of text, which it writes to the file it is given at each change. Return
-// adds a line break there. A tint over the whole screen lets every click through.
+// adds a line break there. A tint over the whole screen lets every click through. While there is an x in
+// the line, a list is open above the window, which takes no keyboard.
 import AppKit
 
 final class Line: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
@@ -8,6 +9,8 @@ final class Line: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                           styleMask: [.titled], backing: .buffered, defer: false)
 
     let tint = NSWindow(contentRect: NSScreen.main!.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    let list = NSWindow(contentRect: NSRect(x: 220, y: 230, width: 300, height: 60),
+                        styleMask: [.borderless], backing: .buffered, defer: false)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         tint.isOpaque = false
@@ -30,8 +33,17 @@ final class Line: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         try! text.write(toFile: CommandLine.arguments[1], atomically: true, encoding: .utf8)
     }
 
-    func controlTextDidChange(_ notification: Notification) { write(field.stringValue) }
-    @objc func submit() { write(field.stringValue + "\n") }
+    func controlTextDidChange(_ notification: Notification) {
+        if field.stringValue.contains("x"), !list.isVisible { window.addChildWindow(list, ordered: .above) }
+        write(field.stringValue)
+    }
+
+    @objc func submit() {
+        window.removeChildWindow(list)
+        list.orderOut(nil)
+        write(field.stringValue + "\n")
+        field.stringValue = ""
+    }
 }
 
 let line = Line()

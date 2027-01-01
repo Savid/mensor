@@ -191,6 +191,11 @@ struct Tests {
 
     @MainActor static func checkWorkspace() async throws {
         let example = Window(pid: 1, number: 1, app: "test", title: "", rect: .zero)
+        let list = Window(pid: 1, number: 2, app: "test", title: "", rect: CGRect(x: 5, y: 5, width: 50, height: 20))
+        precondition(Desktop.front([list, example], keyboard: example.rect) == example)
+        precondition(Desktop.front([list, example], keyboard: list.rect) == list)
+        precondition(Desktop.front([list, example], keyboard: nil) == list)
+        precondition(Desktop.front([list, example], keyboard: CGRect(x: 1, y: 1, width: 1, height: 1)) == list)
         let open = WorkspaceView(windows: [example], running: [1: "test"], focused: example.id)
         let closed = WorkspaceView(windows: [], running: open.running, focused: nil)
         let quit = WorkspaceView(windows: [], running: [:], focused: nil)
@@ -266,11 +271,28 @@ struct Tests {
         var changedOwner = makeFrame(1)
         changedOwner.desktopOwner = 2
         precondition(!first.matches(changedOwner, at: middle))
-        // One image pixel is four screen points. The bottom left corner changes.
+        // One image pixel is four screen points. The bottom left corner changes, by two and then by one.
         context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
         let corner = CGPoint(x: native.minX + 1, y: native.maxY - 1)
         precondition(first.matches(makeFrame(1), at: middle) && !first.matches(makeFrame(1), at: corner))
+        context.clear(CGRect(x: 0, y: 0, width: 2, height: 2))
+        // A caret beside a click, or right under it, is no change, but another on a tint is.
+        context.fill(CGRect(x: 0, y: 0, width: 1, height: 5))
+        precondition(first.matches(makeFrame(1), at: corner))
+        // What is lower can be a part of a digit or a sign.
+        context.clear(CGRect(x: 0, y: 2, width: 1, height: 3))
+        precondition(!first.matches(makeFrame(1), at: corner))
+        context.setFillColor(red: 0, green: 0, blue: 0, alpha: 0.02)
+        context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        precondition(!first.matches(makeFrame(1), at: corner))
+        context.clear(CGRect(x: 0, y: 0, width: 20, height: 20))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        // A button whose edge comes within 16 points looks as narrow as a caret there.
+        context.fill(CGRect(x: 4, y: 0, width: 10, height: 6))
+        precondition(!first.matches(makeFrame(1), at: corner))
+        context.clear(CGRect(x: 4, y: 0, width: 10, height: 6))
+        context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
         let target = Window(pid: 1, number: 1, app: "test", title: "", rect: native)
         func windowFrame(_ image: CGImage, _ front: Window = target) -> Frame {
             Frame(token: "window", front: front, focus: nil, display: 1, native: native, image: image)

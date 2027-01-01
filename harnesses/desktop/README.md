@@ -175,16 +175,18 @@ Only GNOME's portal has been tried.
 - **See.** `screenshot` returns an image and a `frame`, which every pointer and
   keyboard command needs. Coordinates are pixels of the returned image. A frame
   is good for one input, which returns the next.
-- **Act.** Just before input the harness checks that the same window is in
-  front and under the pointer, that the same field has the keyboard, and that
-  the target looks as it did: 16 pixels around a click, the rectangle a drag
-  spans, and for Return, a chord, a terminal or an unknown field everything but
-  a caret. The portal and mutter-test do that for nearly every key and line, as
-  above. A change anywhere else goes unnoticed, such as another question above
-  the button a click is for. If the target changed, it sends nothing and answers
-  `changed` with `input_sent: false` and a new frame. Through the portal it
-  answers `refused`: take another screenshot. It cannot make the check and the
-  input one step, so a person at the same desktop can still get between.
+- **Act.** Just before input the harness checks that the same window is in front
+  and under the pointer, that the same field has the keyboard, and that the
+  target looks as it did: 16 pixels around a click and the rectangle a drag
+  spans, but for a caret of up to 6 pixels, and for Return, a chord, a terminal
+  or an unknown field everything but a caret. The portal and mutter-test do that
+  for nearly every key and line, as above. A thin upright mark of 12 pixels or
+  more, such as "!", can pass for a caret beside a click. A change anywhere else
+  goes unnoticed, such as another question above the button a click is for. If
+  the target changed, it sends nothing and answers `changed` with
+  `input_sent: false` and a new frame. Through the portal it answers `refused`:
+  take another screenshot. It cannot make the check and the input one step, so a
+  person at the same desktop can still get between.
 - **Check.** An action reports that it was sent, not that it worked.
   `settling: true` means the screen was still moving. An error that says
   something *may* have been sent means look first: nothing is ever sent twice.

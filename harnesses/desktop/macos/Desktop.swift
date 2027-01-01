@@ -81,7 +81,16 @@ final class Desktop {
 
     func foreground(_ rows: [Window]) -> Window? {
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-        return rows.first { $0.pid == front.processIdentifier }
+        let own = rows.filter { $0.pid == front.processIdentifier }
+        guard own.count > 1 else { return own.first }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        return Self.front(own, keyboard: element(app, kAXFocusedWindowAttribute).flatMap(frameOf))
+    }
+
+    // What an application opens above its window without giving it the keyboard, such as a browser's
+    // list of suggestions, is not in front. Where nothing says who has the keyboard, the topmost is.
+    static func front(_ own: [Window], keyboard: CGRect?) -> Window? {
+        own.first { $0.rect == keyboard } ?? own.first
     }
 
     func current() throws -> Window {
