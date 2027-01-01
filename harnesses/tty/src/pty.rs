@@ -305,9 +305,9 @@ impl Pty {
             .is_ok_and(|group| group.as_raw_nonzero().get().unsigned_abs() == self.pid())
     }
 
-    /// Whether the thread at `proc` sleeps until something is typed: in a read of the terminal, or, but for a line it
-    /// would see typed, in a call that waits on several files. Only the `first` of a process counts there, as others wait
-    /// for work in such calls. `None` when that cannot be seen.
+    /// Whether the thread at `proc` sleeps until something is typed: in a read or a splice of the terminal, or, but for
+    /// a line it would see typed, in a call that waits on several files. Only the `first` of a process counts there, as
+    /// others wait for work in such calls. `None` when that cannot be seen.
     #[cfg(target_os = "linux")]
     fn asks(&self, proc: &Path, first: bool, input: Input) -> Option<bool> {
         let call = match std::fs::read_to_string(proc.join("syscall")) {
@@ -321,7 +321,8 @@ impl Pty {
         let Ok(number) = call.next()?.parse::<libc::c_long>() else {
             return Some(false);
         };
-        if number != libc::SYS_read {
+        // The first argument of either is what it reads from. `cat` of coreutils 9.12 splices.
+        if ![libc::SYS_read, libc::SYS_splice].contains(&number) {
             return Some(first && input != Input::Line && POLLS.contains(&number));
         }
         let fd = u32::from_str_radix(call.next()?.strip_prefix("0x")?, 16).ok()?;
