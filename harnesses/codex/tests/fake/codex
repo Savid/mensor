@@ -158,6 +158,10 @@ def agent(prompt):
         done(call, {"content": [{"type": "text", "text": json.dumps({"threadId": other["session_id"]})}], "isError": False})
 
         def work():
+            call = spawn("/root/in", **other)
+            done(call, json.dumps({"task_name": "/root/in"}), **other)
+            started("/in")
+            interrupt("interrupt_agent", "in", **other)
             tool("sleep 2", **other)
             hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
 

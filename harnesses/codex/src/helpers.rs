@@ -216,6 +216,8 @@ impl Helpers {
     /// The helper at work that `by` names `target`, if that can be no other.
     fn named(&self, by: &str, target: &str) -> Option<String> {
         let caller = self.list.iter().find(|helper| helper.id == by);
+        // One that was started as a thread, which has no kind, is at the root of names of its own.
+        let caller = caller.filter(|helper| !helper.kind.is_empty());
         let path = caller.map_or(Some("/root"), |helper| helper.name.as_deref());
         let path = path.map(|path| format!("{path}/{target}"));
         let is = |helper: &&Helper| {
