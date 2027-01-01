@@ -141,11 +141,9 @@ fn a_guarded_prompt_stops_the_action_and_stays_open() {
     assert!(detail(&r).contains("nothing was sent"));
     // Without it, the caller answers.
     let (code, r) = s.call(&["send", "y\\r"]);
-    assert_eq!(
-        (code, r["facts"]["at_prompt"].as_bool()),
-        (0, Some(true)),
-        "{r}"
-    );
+    assert_eq!(code, 0, "{r}");
+    let (_, r) = s.call(&["wait", "--ready"]);
+    assert_eq!(r["facts"]["at_prompt"], true, "{r}");
 }
 
 #[test]
@@ -252,11 +250,9 @@ fn a_long_command_stops_at_its_bound_and_keeps_running() {
     let (code, _) = s.call(&["run", "true"]);
     assert_eq!(code, 64, "run while a command runs is refused");
     let (code, r) = s.call(&["send", "\\x03"]);
-    assert_eq!(
-        (code, r["facts"]["at_prompt"].as_bool()),
-        (0, Some(true)),
-        "{r}"
-    );
+    assert_eq!(code, 0, "{r}");
+    let (_, r) = s.call(&["wait", "--ready"]);
+    assert_eq!(r["facts"]["at_prompt"], true, "{r}");
 }
 
 #[test]
@@ -284,7 +280,9 @@ fn a_command_that_waits_for_input_is_told_from_one_that_works() {
             assert_eq!(reason(&r), why, "{line}: {r}");
             assert_eq!(r["facts"]["waiting"], waiting, "{line}: {r}");
             assert_eq!(r["facts"]["at_prompt"], false, "{line}: {r}");
-            let (_, r) = s.call(&["send", answer]);
+            // The shell may take a moment to be back, which `send` does not wait for.
+            s.call(&["send", answer]);
+            let (_, r) = s.call(&["wait", "--ready"]);
             assert_eq!(r["facts"]["at_prompt"], true, "{line}: {r}");
         }
         let (_, r) = s.call(&["run", "--timeout_ms", "700", "sleep 1; (exit 3)"]);
