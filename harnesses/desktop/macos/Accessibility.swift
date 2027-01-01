@@ -1,4 +1,5 @@
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
 
 func attribute(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -107,6 +108,26 @@ func focusedElement() -> AXUIElement? {
     guard AXIsProcessTrusted() else { return nil }
     let system = AXUIElementCreateSystemWide()
     return element(system, kAXFocusedUIElementAttribute)
+}
+
+// Whether macOS says that nothing has the keyboard's focus, as in a game that draws itself, and that the
+// application has the keyboard: another's panel can take it without being in front. macOS may also say
+// nothing at all, and a password field that is not named still turns on secure input.
+func nothingFocused(in front: pid_t) -> Bool {
+    let system = AXUIElementCreateSystemWide()
+    var focus: CFTypeRef?, app: CFTypeRef?, pid: pid_t = 0
+    let result = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focus)
+    // Where nothing has the focus, macOS 15 says "no value" to this too, but fills in the application all the
+    // same, also one whose panel has just taken the keyboard. Apple doesn't document that, and no other
+    // version was looked at: if it fills in none, no key goes.
+    let named = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &app)
+    guard let app, CFGetTypeID(app) == AXUIElementGetTypeID(),
+          AXUIElementGetPid(app as! AXUIElement, &pid) == .success else { return false }
+    return pid == front && nothingFocused(result, application: named, secureInput: IsSecureEventInputEnabled())
+}
+
+func nothingFocused(_ result: AXError, application named: AXError, secureInput: Bool) -> Bool {
+    result == .noValue && [.success, .noValue].contains(named) && !secureInput
 }
 
 func acknowledged(_ result: AXError) throws -> Bool {

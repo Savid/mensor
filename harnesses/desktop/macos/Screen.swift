@@ -366,9 +366,14 @@ extension Desktop {
             throw Refusal("No focused application window. Check for a system prompt or launch an app.")
         }
         func focused() -> Bool {
-            guard let front = previous.front, same(try? current(), front),
-                  let old = previous.focus, .now < requestDeadline,
-                  let now = focusedElement(), CFEqual(old, now),
+            guard let front = previous.front, same(try? current(), front), .now < requestDeadline else { return false }
+            guard let old = previous.focus else {
+                // The whole window was as it is in the picture then, unless the policy has `moving_screen`.
+                // Nothing names what the keys go to, so no other window may have come that could take them.
+                return nothingFocused(in: front.pid) && (try? surface())?.stack.same(as: previous.stack) == true &&
+                    .now < requestDeadline
+            }
+            guard let now = focusedElement(), CFEqual(old, now),
                   .now < requestDeadline, !secure(now) else { return false }
             var pid: pid_t = 0
             return AXUIElementGetPid(now, &pid) == .success && pid == front.pid

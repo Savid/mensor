@@ -288,6 +288,9 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     step("a line stops with its caller", &|| {
         a_line_stops_with_its_caller(&harness, &line);
     });
+    step("keys go to a window where nothing has the focus", &|| {
+        keys_go_where_nothing_has_the_focus(&harness, &line);
+    });
     step("with moving_screen it works what moves", &|| {
         with_moving_screen_it_works_what_moves(&harness.with("moving_screen"), &line);
     });
@@ -398,6 +401,40 @@ fn a_line_stops_with_its_caller(harness: &Harness, line: &Line) {
     );
 }
 
+/// But not to another application's panel that takes the keyboard from it.
+fn keys_go_where_nothing_has_the_focus(harness: &Harness, line: &Line) {
+    harness.act(&["insert", "none"]);
+    eventually(|| line.text() == "none");
+    harness.act(&["key", "b"]);
+    eventually(|| line.text() == "noneb");
+    let got = harness.dir.path().join("got");
+    let got_by_it = || fs::read_to_string(&got).unwrap_or_default();
+    let panel = Command::new(harness.dir.path().join("line"))
+        .args([&line.said, &got])
+        .spawn();
+    let panel = Ending(panel.unwrap());
+    // Long enough that it opens in the middle.
+    let picture = || {
+        let shown = harness.run(&["screenshot"]);
+        shown["facts"]["frame"].as_str().unwrap().to_owned()
+    };
+    let text = "z".repeat(4000);
+    let cut = harness.run(&["insert", "--frame", &picture(), &text]);
+    assert_eq!(cut["stopped"]["reason"], "changed");
+    assert!(cut["facts"]["characters_sent"].as_u64().unwrap() > 0);
+    eventually(|| got.exists());
+    std::thread::sleep(Duration::from_millis(500));
+    // What was under way when it opened.
+    let before = got_by_it();
+    assert!(before.len() < 100, "{before}");
+    let refused = harness.run(&["key", "--frame", &picture(), "c"]);
+    assert_eq!(refused["facts"]["input_sent"], false);
+    assert_eq!(got_by_it(), before);
+    drop(panel);
+    harness.act(&["key", "Return"]);
+    eventually(|| line.text().ends_with('\n'));
+}
+
 /// The strip under the click is another at each look, and the window's title too.
 fn with_moving_screen_it_works_what_moves(harness: &Harness, line: &Line) {
     harness.act(&["insert", "moving"]);
@@ -420,6 +457,18 @@ fn with_moving_screen_it_works_what_moves(harness: &Harness, line: &Line) {
     let sent = harness.run(&["key", "--frame", frame, "Return"]);
     assert_eq!(sent["facts"]["target_changed"], true);
     eventually(|| line.text() == "moving\n");
+    // Nor does a key need anything that has the focus there.
+    harness.act(&["insert", "none"]);
+    harness.act(&["insert", "moving"]);
+    eventually(|| line.text() == "nonemoving");
+    let shown = harness.run(&["screenshot"]);
+    let frame = shown["facts"]["frame"].as_str().unwrap();
+    moves_on(harness);
+    let sent = harness.run(&["key", "--frame", frame, "b"]);
+    assert_eq!(sent["facts"]["target_changed"], true);
+    eventually(|| line.text() == "nonemovingb");
+    harness.act(&["key", "Return"]);
+    eventually(|| line.text() == "nonemovingb\n");
 }
 
 /// Waits until the strip and the title are others than at the last picture, which a slow Mac takes a while for.
