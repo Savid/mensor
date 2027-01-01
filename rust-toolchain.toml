@@ -3,5 +3,6 @@
 channel = "1.97.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
-# The Cloudflare worker is built for this one.
-targets = ["wasm32-unknown-unknown"]
+# The Cloudflare worker is built for the first. `make lint` checks what runs on
+# a Mac for the second.
+targets = ["wasm32-unknown-unknown", "aarch64-apple-darwin"]

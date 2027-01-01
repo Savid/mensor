@@ -15,7 +15,7 @@ make check    # fmt-check, lint, test, deny and boundary, over mensor and the ha
 make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty, test-mind and test-mensor-harness too) over mensor's crates only
 make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-mind and test-mensor-harness too
 make fmt      # rustfmt
-make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck on every script: warnings refused
+make lint     # clippy on every target and feature (the pure crates for wasm and what runs on a Mac for macOS too), pedantic, the docs, and shellcheck on every script: warnings refused
 make test     # every native test, the end-to-end ones, the real tty-harness, and mind-harness and mensor-harness against a real mensor, included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
@@ -118,7 +118,8 @@ CI runs each of them for a change that needs it.
   joins its patterns. A job that is skipped counts as passed.
 - Only a change to desktop-harness's own code, `shared/coalition`, the hand's
   commands, harness-kit, tty-harness, agent-harness, how a binary is stopped or
-  the toolchain waits for a Mac.
+  the toolchain waits for a Mac. `make lint` checks what runs there on Linux,
+  for any change.
 - Actions are pinned by commit, tools by version, and the images a release
   is built from by digest. cargo-deny's version is in the `Makefile` and in
   `.github/actions/setup-rust`: change both.

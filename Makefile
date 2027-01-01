@@ -6,8 +6,11 @@ help: ## List the targets
 
 # The harnesses that build on a Mac, with the libraries they share. The others use what only Linux has.
 MAC_HARNESSES := -p harness-kit -p tty-harness -p desktop-harness -p agent-harness -p browser-harness -p amp-harness -p minds-client -p mind-harness
+# Those whose tests a Mac leaves nothing of unused.
+MAC_LINTED := $(subst -p agent-harness,,$(MAC_HARNESSES))
+DARWIN := $(filter Darwin,$(shell uname))
 # Every package under harnesses/ that builds here, which a plain cargo command leaves out.
-HARNESSES = $(if $(filter Darwin,$(shell uname)),$(MAC_HARNESSES),$(shell cargo metadata --format-version 1 --no-deps --locked | jq -r '.workspace_root as $$root | .packages[] | select(.manifest_path | startswith($$root + "/harnesses/")) | "-p \(.name)"'))
+HARNESSES = $(if $(DARWIN),$(MAC_HARNESSES),$(shell cargo metadata --format-version 1 --no-deps --locked | jq -r '.workspace_root as $$root | .packages[] | select(.manifest_path | startswith($$root + "/harnesses/")) | "-p \(.name)"'))
 # Without it, a harness target would run its cargo command over mensor's crates instead.
 NEED_HARNESSES = $(if $(strip $(HARNESSES)),,$(error no harnesses found: are cargo and jq on PATH?))
 
@@ -31,13 +34,19 @@ fmt-check: ## Fail if anything is not formatted
 # The crates that build for wasm: the pure ones, and the worker.
 WASM_CRATES := -p mensor-protocol -p mensor-mind -p mensor-hand -p mensor-model -p mensor-api -p mensor-object -p mensor-cloudflare
 
+# Checks what runs on a Mac without one: clippy needs only rustup's target, and nothing of the C some crates build, which
+# needs a Mac. A crate with tests that are for Linux alone is checked without them.
+LINT_MAC := $(if $(DARWIN),,CC_aarch64_apple_darwin=true AR_aarch64_apple_darwin=true) cargo clippy --target aarch64-apple-darwin --locked
+
 .PHONY: lint
-lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm too, the docs, and shellcheck on every script, warnings refused
+lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm and what runs on a Mac for macOS too, the docs, and shellcheck on every script, warnings refused
 
 .PHONY: lint-mensor
 lint-mensor:
 	cargo clippy --all-targets --all-features --locked -- -D warnings
 	cargo clippy $(WASM_CRATES) --target wasm32-unknown-unknown --all-features --locked -- -D warnings
+	$(LINT_MAC) -p coalition -p mensor-hand-host --all-targets -- -D warnings
+	$(LINT_MAC) -p mensor --all-features -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked --quiet
 	shellcheck $$(git ls-files '*.sh' ':!:harnesses/')
 
@@ -45,6 +54,8 @@ lint-mensor:
 lint-harnesses:
 	$(NEED_HARNESSES)
 	cargo clippy $(HARNESSES) --all-targets --all-features --locked -- -D warnings
+	$(LINT_MAC) $(MAC_LINTED) --all-targets -- -D warnings
+	$(LINT_MAC) -p agent-harness -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc $(HARNESSES) --all-features --no-deps --locked --quiet
 	shellcheck $$(git ls-files 'harnesses/*.sh')
 
@@ -94,7 +105,7 @@ build: ## The release binaries, at target/release: mensor, mensor-mind and menso
 build-harnesses: ## The harnesses' binaries, at target/harness; on a Mac of those that build there, with desktop-harness.app
 	$(NEED_HARNESSES)
 	cargo build --profile harness --locked $(HARNESSES)
-	[ "$$(uname)" != Darwin ] || harnesses/desktop/macos/build.sh target/harness
+	[ -z "$(DARWIN)" ] || harnesses/desktop/macos/build.sh target/harness
 
 .PHONY: build-android
 build-android: ## android-harness for the phone, static aarch64, at target/aarch64-unknown-linux-musl/harness (needs rustup's aarch64-unknown-linux-musl)
@@ -150,7 +161,7 @@ test-macos-commands:
 # what killed ones left, which some of those look at.
 .PHONY: test-macos-harnesses
 test-macos-harnesses:
-	cargo clippy -p harness-kit -p tty-harness -p desktop-harness --all-targets --locked -- -D warnings
+	cargo clippy $(MAC_LINTED) --all-targets --locked -- -D warnings
 	cargo test -p harness-kit --locked
 	RUST_TEST_THREADS=12 cargo test -p tty-harness -p desktop-harness -p agent-harness --locked
 
