@@ -122,7 +122,7 @@ Until then its state is `helpers_working`, archived or not. One of them that wai
 `thread_read`, `thread_send`, `thread_wait` and `thread_halt` take such a thread too: one whose `parentThreadID` leads,
 over any number of threads, to one in the ledger. Every other thread of the account is refused, as is one under a thread
 that Amp does not show to the key (404). Amp gives no parent once that is deleted: a thread under it is then out of
-reach, unless the harness has seen the parent before, which it remembers until its daemon ends.
+reach, unless the daemon still remembers the parent: it keeps what it has seen of 5000 threads.
 
 If a lookup on the way up fails otherwise, whose the working thread is cannot be told. It is never touched nor taken for
 idle, but named under `unresolved`. A halt is not `done` while it works. A wait looks once more, then gives the answer as

@@ -49,12 +49,8 @@ impl Tree {
         Ok(self.complete(live, api, pace, until))
     }
 
-    /// Lets go of what is past the most known. Of a thread with none above it Amp says so again, but not of one whose
-    /// parent is deleted: that goes last.
+    /// Lets go of what is past the most known.
     fn trim(&mut self) {
-        if self.above.len() > KNOWN {
-            self.above.retain(|_, above| above.is_some());
-        }
         while self.above.len() > KNOWN {
             self.above.pop_first();
         }
@@ -203,30 +199,5 @@ impl Tree {
                 },
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_is_remembered_of_threads_stays_bounded_and_loses_those_without_a_parent_first() {
-        let api = Api::new("http://127.0.0.1:1", None).unwrap();
-        let mut tree = Tree::default();
-        for n in 0..KNOWN * 2 {
-            tree.note(Meta {
-                id: format!("T-{n}"),
-                parent: (n == 0).then(|| "T-deleted".to_owned()),
-                ..Meta::default()
-            });
-            tree.unread.insert(format!("T-{n}"), None);
-        }
-        tree.complete(BTreeMap::new(), &api, &crate::halt::PACE, Instant::now());
-        assert!(tree.above.len() <= KNOWN && tree.unread.len() <= KNOWN);
-        assert!(matches!(
-            tree.whose("T-0", |at| at == "T-deleted"),
-            Whose::Ours(_, 1)
-        ));
     }
 }

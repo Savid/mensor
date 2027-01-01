@@ -164,8 +164,8 @@ pub(crate) struct Page<T> {
     pub event: Option<u64>,
 }
 
-/// Why what was to change something got no answer, and whether it may have been done all the same.
-type Unsure = (Failure, bool);
+/// Why what was to change something failed, and whether it may have been done all the same.
+type Undone = (Failure, bool);
 
 /// Amp's API at one base URL, asked with one key, through `curl`.
 pub struct Api {
@@ -205,7 +205,7 @@ impl Api {
     }
 
     /// `POST /threads`, never sent twice: the API has no idempotency key for it.
-    pub fn create(&self, body: &Value, until: Instant) -> Result<Created, Unsure> {
+    pub fn create(&self, body: &Value, until: Instant) -> Result<Created, Undone> {
         let answer = self.send("POST", "/threads", Some(body), until, 0)?;
         let thread = &answer["thread"];
         let text = |name: &str| thread[name].as_str().map(str::to_owned);
@@ -221,14 +221,14 @@ impl Api {
     }
 
     /// `POST /threads/{id}/messages`: a follow-up, under the idempotency key in `body`.
-    pub fn post(&self, thread: &str, body: &Value, until: Instant) -> Result<(), Unsure> {
+    pub fn post(&self, thread: &str, body: &Value, until: Instant) -> Result<(), Undone> {
         let path = format!("/threads/{thread}/messages");
         self.send("POST", &path, Some(body), until, RETRIES)
             .map(drop)
     }
 
     /// Interrupt only the current turn. A retry after a lost response could stop the next turn.
-    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Unsure> {
+    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Undone> {
         let path = format!("/threads/{thread}/interrupt");
         self.send("POST", &path, None, until, 0).map(drop)
     }
@@ -436,7 +436,7 @@ impl Api {
         body: Option<&Value>,
         until: Instant,
         retries: u32,
-    ) -> Result<Value, Unsure> {
+    ) -> Result<Value, Undone> {
         let curl = self.curl.as_ref().ok_or((Failure::NoKey, false))?;
         let (answer, unsure) = curl.ask(method, path, body, until, retries, RETRY_DELAY);
         let (code, body) = answer.map_err(|failure| (failure.into(), unsure))?;
