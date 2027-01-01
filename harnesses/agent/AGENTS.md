@@ -25,6 +25,7 @@ What a thread does follows from its hooks and from looks at its window, at the t
 |---|---|
 | `src/lib.rs` | The commands |
 | `src/agent.rs` | What an agent is to the rest: the trait, and what its hooks say in words of no agent's own |
+| `src/check.rs` | Whether an agent's program is there, new enough and logged in |
 | `src/codex.rs` | Codex: its command line, settings and trust, its hooks, its window, its tools for helpers |
 | `src/hooks.rs` | The program an agent runs at each hook, and the daemon's side that hears it |
 | `src/thread.rs` | One thread, as its hooks tell of it |

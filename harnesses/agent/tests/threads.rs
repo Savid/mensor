@@ -870,6 +870,26 @@ fn an_agent_says_what_it_takes_and_nothing_else_is_passed_on() {
     assert_eq!(started["facts"]["options"], options);
 }
 
+/// A model of another provider may need no login, so only the version decides.
+#[test]
+fn a_check_says_what_the_agent_s_program_says_of_itself() {
+    let check = |env: &[(&'static str, &'static str)]| {
+        Session::with(env).ask("agent_check", json!({"agent": "codex"}))
+    };
+    let facts = json!({"agent": "codex", "version": "0.180.0", "logged_in": true});
+    let well = check(&[]);
+    assert_eq!((reason(&well), &well["facts"]), ("done", &facts));
+    let facts = json!({"agent": "codex", "version": "0.180.0", "logged_in": false, "login": "Not logged in"});
+    let out = check(&[("FAKE_LOGIN", "none")]);
+    assert_eq!((reason(&out), &out["facts"]), ("done", &facts));
+    let old = check(&[("FAKE_VERSION", "0.179.9")]);
+    assert_eq!(reason(&old), "changed", "{old}");
+    assert!(view(&old).ends_with("needs Codex 0.180.0 or later"));
+    let crash = check(&[("FAKE_VERSION", "crash")]);
+    assert_eq!(reason(&crash), "changed", "{crash}");
+    assert!(view(&crash).starts_with("`codex --version` failed: Error"));
+}
+
 #[test]
 fn a_policy_names_agents_there_are() {
     let mut s = Session::new();

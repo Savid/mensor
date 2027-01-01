@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agent::{About, Agent, Did, Event, Heard, Setting, Shown, Skip, Start};
+use crate::agent::{About, Agent, Call, Did, Does, Event, Heard, Setting, Shown, Skip, Start};
 use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
@@ -41,7 +41,9 @@ The user can review them by running `codex` there.",
 pub(crate) const ABOUT: About = About {
     name: "codex",
     title: "Codex",
-    needs: "Codex 0.180.0 or later",
+    oldest: [0, 180, 0],
+    version: &["codex", "--version"],
+    login: &["codex", "login", "status"],
     // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
     clear: ("\\x15", 2000),
     options: &[
@@ -132,6 +134,23 @@ impl Agent for Codex {
         row.trim_start_matches(MARKS).trim_start()
     }
 
+    /// Among what came after the last message, which is above the row for the next.
+    fn error(&self, screen: &Screen) -> Option<String> {
+        let rows: Vec<_> = screen.text.lines().collect();
+        let last = rows.iter().rposition(|row| row.starts_with(MARKS))?;
+        let since = rows[..last].iter().rposition(|row| row.starts_with(MARKS));
+        let rows = &rows[since.unwrap_or(0)..last];
+        let at = rows.iter().rposition(|row| row.starts_with('■'))?;
+        let more = rows[at + 1..]
+            .iter()
+            .take_while(|row| !row.starts_with(['•', '─']));
+        let rows: Vec<_> = std::iter::once(&rows[at])
+            .chain(more)
+            .map(|row| row.trim())
+            .collect();
+        Some(rows.join("\n").trim_start_matches(['■', ' ']).to_owned())
+    }
+
     fn hear(&self, mut said: Value) -> Option<Heard> {
         let mut take = |name: &str| said.get_mut(name).map(Value::take).unwrap_or_default();
         let (mut input, result) = (take("tool_input"), take("tool_response"));
@@ -143,16 +162,24 @@ impl Agent for Codex {
             "SubagentStart" => Event::Starts,
             "PreToolUse" if let Some(asks) = asks(&tool, &input) => Event::Asks(asks),
             "PreToolUse" => {
+                let (does, subject) = does(&tool, &input);
+                let files = match does {
+                    Does::Change => files(input["command"].as_str().unwrap_or_default()),
+                    _ => Vec::new(),
+                };
                 let starts = is(&tool, "spawn_agent").then(|| start(&id, &input, &Value::Null));
                 if input["message"].as_str().is_some_and(encrypted) {
                     input["message"] = json!("(encrypted by Codex)");
                 }
-                Event::Step {
+                Event::Step(Call {
                     id,
+                    does,
+                    subject,
+                    files,
                     tool,
                     input,
                     starts,
-                }
+                })
             }
             "PostToolUse" => Event::Stepped {
                 did: did(&id, &tool, &input, &result),
@@ -246,6 +273,53 @@ fn options(text: &str) -> bool {
         Some(next || before)
     };
     options() == Some(true)
+}
+
+/// What a call of `tool` does, and to what, as far as that is known.
+fn does(tool: &str, input: &Value) -> (Does, String) {
+    let command = input["command"].as_str().unwrap_or_default();
+    if let Some(name) = tool.strip_prefix("mcp__") {
+        let does = if tool == THREAD {
+            Does::Helper
+        } else {
+            Does::Tool
+        };
+        return (does, name.replacen("__", " ", 1));
+    }
+    if tool == "Bash" {
+        return (Does::Command, command.to_owned());
+    }
+    if tool == "apply_patch" {
+        return (Does::Change, String::new());
+    }
+    let groups = ["collaboration", "multi_agent_v1"];
+    if tool != "spawn_agent" && !groups.iter().any(|group| tool.starts_with(group)) {
+        return (Does::Other, String::new());
+    }
+    let named = text(input, "task_name").or(text(input, "target"));
+    (Does::Helper, named.unwrap_or_default())
+}
+
+/// The files that a patch names, by the lines that Codex takes for that.
+fn files(patch: &str) -> Vec<String> {
+    let mut updates = false;
+    let files = patch.lines().filter_map(|line| {
+        // Among the changes to a file, a space at the start makes it one of that file's own lines.
+        let line = if updates {
+            line.trim_end()
+        } else {
+            line.trim()
+        };
+        let (what, file) = line.strip_prefix("*** ")?.split_once(": ")?;
+        match what {
+            "Add File" | "Delete File" => updates = false,
+            "Update File" => updates = true,
+            "Move to" => {}
+            _ => return None,
+        }
+        Some(file.to_owned())
+    });
+    files.collect()
 }
 
 /// What a call of `tool` asks the user, if it does.

@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 harness-kit.workspace = true
 # To wait for a hook to go, for a call's end and for news of the thread at once, without `unsafe`.
-rustix = { workspace = true, features = ["std", "event"] }
+rustix = { workspace = true, features = ["std", "event", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 # The hash by which Codex knows a hook.

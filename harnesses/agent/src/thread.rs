@@ -10,7 +10,7 @@ use harness_kit::reply::{cap, clip};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Did, Event, Heard, Options, Shown, Start};
+use crate::agent::{Agent, Call, Did, Does, Event, Heard, Options, Shown};
 use crate::helpers::{Helper, Helpers};
 use crate::questions::{Answer, Open, Questions};
 use crate::record::Record;
@@ -18,6 +18,8 @@ use crate::terminal::{Screen, Terminal};
 
 /// The most bytes of a step's input or result, where a few steps are told of.
 pub(crate) const CUT: usize = 300;
+/// The most files that a step names.
+const FILES: usize = 100;
 /// The most characters of a text in the record.
 const WHOLE: usize = 30_000;
 /// What became of a question that was open then.
@@ -49,6 +51,11 @@ pub(crate) enum State {
 pub(crate) struct Step {
     #[serde(skip)]
     id: String,
+    does: Does,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    subject: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
     tool: String,
     /// `running` or `done`; `unfinished` if the turn ended first.
     state: &'static str,
@@ -227,7 +234,8 @@ impl Thread {
         } else {
             // As when it was interrupted, or could not reach its model.
             self.doubted = None;
-            self.fail(screen.end().to_owned(), now);
+            let why = self.agent.error(screen);
+            self.fail(why.unwrap_or_else(|| screen.end().to_owned()), now);
         }
     }
 
@@ -276,10 +284,8 @@ impl Thread {
                 self.began = now;
             }
             self.note(None, began);
-        } else if matches!(
-            event,
-            Event::Step { .. } | Event::Asks(_) | Event::Over { .. }
-        ) && self.state != State::Working
+        } else if matches!(event, Event::Step(_) | Event::Asks(_) | Event::Over { .. })
+            && self.state != State::Working
         {
             // It works again of its own, as after a helper's report.
             self.work();
@@ -287,12 +293,7 @@ impl Thread {
         }
         match event {
             Event::Prompt(_) | Event::Starts => {}
-            Event::Step {
-                id,
-                tool,
-                input,
-                starts,
-            } => self.step(who, &by, id, tool, &input, starts),
+            Event::Step(call) => self.step(who, &by, call),
             Event::Stepped {
                 id,
                 tool,
@@ -303,7 +304,8 @@ impl Thread {
                 for one in &mut questions {
                     one.text = whole(&one.text);
                     for choice in &mut one.choices {
-                        choice.label = whole(&choice.label);
+                        // On one line, as an answer has to be.
+                        choice.label = whole(&choice.label.replace(char::is_control, " "));
                         choice.about = whole(&choice.about);
                     }
                 }
@@ -370,34 +372,31 @@ impl Thread {
     }
 
     /// Takes that a step begins, `who`'s if a helper's: `by` names it or the thread.
-    fn step(
-        &mut self,
-        who: Option<&str>,
-        by: &str,
-        id: String,
-        tool: String,
-        input: &Value,
-        starts: Option<Start>,
-    ) {
-        if let Some(start) = starts {
-            self.helpers.called(who, by, &id, start);
+    fn step(&mut self, who: Option<&str>, by: &str, call: Call) {
+        if let Some(start) = call.starts {
+            self.helpers.called(who, by, &call.id, start);
         }
-        let input = action(input);
-        self.note(
-            who,
-            json!({"kind": "step", "step": id, "tool": tool, "state": "running", "input": whole(&input)}),
-        );
-        if self.steps.len() == STEPS {
-            self.steps.pop_front();
-        }
-        self.steps.push_back(Step {
-            id,
-            tool,
+        let input = action(&call.input);
+        let step = Step {
+            id: call.id,
+            does: call.does,
+            subject: clip(&call.subject, CUT).to_owned(),
+            files: call.files.into_iter().take(FILES).collect(),
+            tool: call.tool,
             state: "running",
             input: clip(&input, CUT).to_owned(),
             result: String::new(),
             helper: who.map(str::to_owned),
-        });
+        };
+        let mut entry = json!(step);
+        entry["kind"] = json!("step");
+        entry["step"] = json!(step.id);
+        entry["input"] = json!(whole(&input));
+        self.record.add(entry);
+        if self.steps.len() == STEPS {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(step);
     }
 
     /// Takes that a step is done, and what it `did` to a helper.

@@ -471,14 +471,13 @@ fn a_question_too_long_to_keep_whole_is_cut() {
 #[test]
 fn a_question_is_one_whichever_tool_asks_it() {
     let mut t = Told::new();
-    let asks =
-        json!({"questions": [{"title": "Which?", "options": ["red", "blue"]}, {"title": "Why?"}]});
+    let asks = json!({"questions": [{"title": "Which?", "options": ["red", "light\nblue"]}, {"title": "Why?"}]});
     t.begin("request_user_input_async", &asks, &json!({}));
     let asked = t.thread.questions.open[0].facts();
     assert_eq!(
         asked["asks"],
         json!([
-            {"kind": "choice", "text": "Which?", "choices": [{"label": "red"}, {"label": "blue"}]},
+            {"kind": "choice", "text": "Which?", "choices": [{"label": "red"}, {"label": "light blue"}]},
             {"kind": "text", "text": "Why?"},
         ])
     );
@@ -488,4 +487,51 @@ fn a_question_is_one_whichever_tool_asks_it() {
         .agent
         .deliver(&json!({"tool_input": asks}), &answer);
     assert!(delivered.contains(r"Which? blue\nWhy? calm"), "{delivered}");
+}
+
+/// Whatever Codex calls its tools.
+#[test]
+fn a_step_says_what_it_does_and_to_what() {
+    let mut t = Told::new();
+    let patch = "*** Begin Patch\n*** Update File: a b.rs\n*** Move to: c.rs\n@@\n-*** Add File: x\n *** Add File: x\n+y\n*** Add File: d\n+z\n  *** Delete File: e \n*** End Patch";
+    let run = |command: &str| json!({"command": command});
+    for (tool, input, does, subject) in [
+        ("Bash", run("ls -l"), "command", "ls -l"),
+        ("apply_patch", run(patch), "change", ""),
+        (
+            "collaborationspawn_agent",
+            json!({"task_name": "one"}),
+            "helper",
+            "one",
+        ),
+        ("collaborationwait_agent", json!({}), "helper", ""),
+        (
+            "mcp__docs__find_page",
+            json!({"id": 1}),
+            "tool",
+            "docs find_page",
+        ),
+        ("view_image", json!({"path": "x.png"}), "other", ""),
+    ] {
+        t.begin(tool, &input, &json!({}));
+        let step = json!(t.thread.steps.back().unwrap());
+        assert_eq!(step["does"], does);
+        assert_eq!(step["subject"].as_str().unwrap_or_default(), subject);
+        let files = json!(["a b.rs", "c.rs", "d", "e"]);
+        assert_eq!(step["files"] == files, does == "change", "{step}");
+    }
+}
+
+/// Codex marks it, and goes on below. A message that looks like one is none.
+#[test]
+fn a_turn_that_failed_has_the_window_s_words_for_it() {
+    let mut t = Told::new();
+    let window = "\u{203a} go\n\u{25a0} an older one\n\u{203a} go\n  \u{25a0} no error\n\u{2022} Working on it\n\
+        \u{25a0} The model is not\n  supported.\n\u{2500}\u{2500}\u{2500}\n\u{203a} Ask anything";
+    t.shows("Ready", window, 5);
+    assert_eq!(t.thread.error, "The model is not\nsupported.");
+    t.prompt("go", &json!({}));
+    let none = "\u{203a} go\n  \u{25a0} no error\n\u{203a} Ask anything";
+    t.shows("Ready", none, 5);
+    assert_eq!(t.thread.error, none);
 }

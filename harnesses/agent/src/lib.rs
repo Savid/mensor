@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod check;
 mod codex;
 mod helpers;
 pub mod hooks;
@@ -113,6 +114,7 @@ the rights of the user: start one, follow it up, answer what it asks, wait for i
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread's id.", 1, 80);
         let prompt = |name, about| Field::text(name, about, 1, 20_000).required();
+        let agent = || Field::choice("agent", "The agent that works.", &NAMES).required();
         let chars = |most| {
             Field::int(
                 "chars",
@@ -125,11 +127,17 @@ the rights of the user: start one, follow it up, answer what it asks, wait for i
             Spec::new("agents", "List the agents a thread can be of: what each needs, the options it takes, and the kinds of question that \
 `thread_answer` answers."),
             Spec::new(
+                "agent_check",
+                "Say whether an agent's program is here and new enough, and whether it says that it is logged in, which not every model needs. Only a thread shows that it works.",
+            )
+            .field(agent())
+            .operand("agent"),
+            Spec::new(
                 "thread_start",
                 "Start a thread: an agent that works on its own in a folder, with a shell that can do all this user can. It \
 answers at once with the thread; then `thread_wait` for it.",
             )
-            .field(Field::choice("agent", "The agent that works.", &NAMES).required())
+            .field(agent())
             .field(prompt("prompt", "The task, whole: the agent sees this and the folder, and nothing of this conversation."))
             .field(Field::line("folder", "The folder to work in, as an absolute path.", 1, 1000).required())
             .field(Field::texts("options", "Options of that agent, each as NAME=VALUE, such as effort=low: `agents` lists them. What is not given is as the \
@@ -256,6 +264,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
         let named = || self.find(args.text("thread").unwrap_or_default());
         match command {
             "agents" => self.agents(),
+            "agent_check" => self.check(args.text("agent").unwrap_or_default()),
             "thread_start" => self.start(args),
             "thread_wait" => self.telling(|all| all.wait(args)),
             "thread_answer" => self.give(args),
@@ -300,10 +309,16 @@ impl Agents {
         threads.iter().position(|t| t.id == id).ok_or(UNKNOWN)
     }
 
+    /// The agent of that `name`, if it may work.
+    fn allowed(&self, name: &str) -> Result<&'static dyn Agent, String> {
+        let agent = agent::named(name).filter(|_| self.allowed.contains(&name));
+        agent.ok_or_else(|| format!("this session's policy allows no agent {name:?}"))
+    }
+
     fn start(&mut self, args: &Args) -> Reply {
-        let name = args.text("agent").unwrap_or_default();
-        let Some(agent) = agent::named(name).filter(|_| self.allowed.contains(&name)) else {
-            return Reply::refused(format!("this session's policy allows no agent {name:?}"));
+        let agent = match self.allowed(args.text("agent").unwrap_or_default()) {
+            Ok(agent) => agent,
+            Err(why) => return Reply::refused(why),
         };
         let options = match agent.about().options(&args.texts("options")) {
             Ok(options) => options,
@@ -350,6 +365,28 @@ impl Agents {
                 Reply::error(why)
             }
         }
+    }
+
+    /// What the program of the agent of that `name` says of itself.
+    fn check(&self, name: &str) -> Reply {
+        let agent = match self.allowed(name) {
+            Ok(agent) => agent,
+            Err(why) => return Reply::refused(why),
+        };
+        let (facts, why) = check::check(agent.about());
+        let title = agent.about().title;
+        match why {
+            Some(why) => Reply::new(Reason::Changed, format!("{title} cannot work here")).view(why),
+            None => Reply::new(Reason::Done, "").view(format!(
+                "{title} {} is here{}",
+                facts["version"].as_str().unwrap_or_default(),
+                match facts["login"].as_str() {
+                    Some(words) => format!(", and says of its login: {words}"),
+                    None => ", and logged in".to_owned(),
+                }
+            )),
+        }
+        .facts(&facts)
     }
 
     fn send(&mut self, at: usize, text: &str) -> Reply {
@@ -417,7 +454,7 @@ impl Agents {
                 "{} ran none of this harness's hooks within {} s, so it cannot be followed; this harness needs {}",
                 agent.about().title,
                 TAKE.as_secs(),
-                agent.about().needs
+                agent.about().needs()
             ),
             Err(why) => why,
         };

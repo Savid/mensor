@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::codex::Codex;
@@ -41,6 +42,11 @@ pub(crate) trait Agent: Debug + Sync {
     /// What stands in the row of its window where a message is typed. There is always something, unless that row is not there.
     fn row<'a>(&self, screen: &'a Screen) -> &'a str;
 
+    /// What its window says of why its last turn ended without an answer.
+    fn error(&self, _screen: &Screen) -> Option<String> {
+        None
+    }
+
     /// What a hook said; nothing if that does not matter.
     fn hear(&self, said: Value) -> Option<Heard>;
 
@@ -57,8 +63,11 @@ pub(crate) struct About {
     /// Its name in a request and in facts, and in a sentence.
     pub(crate) name: &'static str,
     pub(crate) title: &'static str,
-    /// The program, and from which version on it can be followed.
-    pub(crate) needs: &'static str,
+    /// The version from which on it can be followed.
+    pub(crate) oldest: [u32; 3],
+    /// The command line that says its version, and the one that fails, and says why, unless a login is stored.
+    pub(crate) version: &'static [&'static str],
+    pub(crate) login: &'static [&'static str],
     /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
     pub(crate) clear: (&'static str, usize),
     /// What can be chosen for a thread.
@@ -77,6 +86,11 @@ pub(crate) struct Setting {
 }
 
 impl About {
+    pub(crate) fn needs(&self) -> String {
+        let [major, minor, patch] = self.oldest;
+        format!("{} {major}.{minor}.{patch} or later", self.title)
+    }
+
     pub(crate) fn facts(&self) -> Value {
         let options = self.options.iter().map(|option| {
             let mut facts = json!({"name": option.name, "about": option.about});
@@ -88,7 +102,7 @@ impl About {
         json!({
             "agent": self.name,
             "title": self.title,
-            "needs": self.needs,
+            "needs": self.needs(),
             "options": options.collect::<Vec<_>>(),
             "asks": self.asks,
         })
@@ -169,13 +183,8 @@ pub(crate) enum Event {
     Prompt(String),
     /// The helper starts.
     Starts,
-    /// A tool call begins. It may be one that starts a helper.
-    Step {
-        id: String,
-        tool: String,
-        input: Value,
-        starts: Option<Start>,
-    },
+    /// A tool call begins.
+    Step(Call),
     /// A tool call was answered.
     Stepped {
         id: String,
@@ -187,6 +196,36 @@ pub(crate) enum Event {
     Asks(Vec<Question>),
     /// The turn is over, with this answer, which for a helper is a report to whoever started it if it `reports`.
     Over { reply: String, reports: bool },
+}
+
+#[derive(Debug)]
+pub(crate) struct Call {
+    pub(crate) id: String,
+    pub(crate) does: Does,
+    /// What it does that to, if that is known: a command, a helper, a server and its tool.
+    pub(crate) subject: String,
+    /// The names of the files that it changes.
+    pub(crate) files: Vec<String>,
+    /// The agent's own name for it.
+    pub(crate) tool: String,
+    pub(crate) input: Value,
+    /// The helper that it starts, if it is to start one.
+    pub(crate) starts: Option<Start>,
+}
+
+/// What kind of thing a tool call does, whatever the agent calls it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Does {
+    /// It runs a command.
+    Command,
+    /// It changes files.
+    Change,
+    /// It starts a helper, or has to do with one.
+    Helper,
+    /// It uses a tool of a server that the user added.
+    Tool,
+    Other,
 }
 
 /// What a tool call did to a helper.
