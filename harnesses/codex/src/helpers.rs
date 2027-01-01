@@ -19,9 +19,8 @@ pub(crate) struct Helper {
     under: Option<String>,
     name: Option<String>,
     pub(crate) task: Option<String>,
-    /// The call that started it, or all that may have.
+    /// The call that started it.
     call: String,
-    maybe: Vec<String>,
     pub(crate) state: State,
     /// Its last turn's id.
     turn: String,
@@ -90,6 +89,8 @@ pub(crate) struct Helpers {
     /// As they came.
     pub(crate) list: Vec<Helper>,
     calls: Vec<Call>,
+    /// How many helpers were started by one of `calls`, without a sign of which.
+    unsure: usize,
     /// The helpers that more is known of than before.
     pub(crate) learned: BTreeSet<String>,
 }
@@ -107,16 +108,23 @@ impl Helpers {
                 kind: kind.to_owned(),
                 ..Helper::default()
             };
+            let open = |call: &Call| call.helper.is_none();
             let its = |call: &Call| call.helper.as_deref() == Some(id);
-            if let Some(at) = self.calls.iter().position(its) {
-                helper.of(&self.calls.remove(at));
-            } else if event == "SubagentStart" {
-                let open = self.calls.iter().filter(|call| call.helper.is_none());
-                helper.maybe = open.map(|call| call.id.clone()).collect();
+            let mut may: Vec<_> = self.calls.iter().filter(|call| its(call)).collect();
+            if may.is_empty() && event == "SubagentStart" {
+                may = self.calls.iter().filter(|call| open(call)).collect();
+            }
+            if let [call] = may[..] {
+                helper.of(call);
+                self.calls.retain(|call| call.id != helper.call);
+            } else if let Some(first) = may.first() {
+                let same = may.iter().all(|call| call.by == first.by);
+                helper.under = same.then(|| first.by.clone());
+                self.unsure += 1;
             }
             self.list.push(helper);
             self.learned.insert(id.to_owned());
-            self.assign();
+            self.settle();
         }
         let Some(helper) = self.get(id) else {
             return false;
@@ -132,69 +140,24 @@ impl Helpers {
         true
     }
 
-    /// Gives the helpers their calls. As many helpers as there are calls that may have started them have all of those, so no
-    /// other helper has one.
-    fn assign(&mut self) {
-        loop {
-            for helper in &mut self.list {
-                let mut by = (self.calls.iter())
-                    .filter(|c| helper.maybe.contains(&c.id))
-                    .map(|c| &c.by);
-                if helper.under.is_none()
-                    && let Some(first) = by.next()
-                    && by.all(|by| by == first)
-                {
-                    helper.under = Some(first.clone());
-                    self.learned.insert(helper.id.clone());
-                }
-            }
-            let unsure = || self.list.iter().filter(|helper| !helper.maybe.is_empty());
-            let within = |calls: &[String]| {
-                unsure()
-                    .filter(|a| a.maybe.iter().all(|c| calls.contains(c)))
-                    .count()
-            };
-            let Some(calls) = unsure()
-                .map(|a| a.maybe.clone())
-                .find(|calls| within(calls) >= calls.len())
-            else {
-                return;
-            };
-            for helper in &mut self.list {
-                if let [only] = &calls[..]
-                    && helper.maybe == calls
-                    && let Some(call) = self.calls.iter().find(|call| call.id == *only)
-                {
-                    helper.of(call);
-                    self.learned.insert(helper.id.clone());
-                }
-                if helper.maybe.iter().all(|call| calls.contains(call)) {
-                    helper.maybe.clear();
-                }
-            }
-            self.forget(|call| calls.contains(&call.id));
-        }
-    }
-
-    /// Those calls start no helper any more.
-    fn forget(&mut self, which: impl Fn(&Call) -> bool) {
-        self.calls.retain(|call| !which(call));
-        for helper in &mut self.list {
-            helper
-                .maybe
-                .retain(|id| self.calls.iter().any(|call| call.id == *id));
+    /// Once as many helpers came of the open calls as there are, none of those starts another.
+    fn settle(&mut self) {
+        if self
+            .calls
+            .iter()
+            .filter(|call| call.helper.is_none())
+            .count()
+            <= self.unsure
+        {
+            self.calls.retain(|call| call.helper.is_some());
+            self.unsure = 0;
         }
     }
 
     /// `by` calls `tool` with that `input`.
     pub(crate) fn called(&mut self, by: &str, id: &str, tool: &str, input: &Value) {
         if is(tool, "spawn_agent") {
-            // Codex runs the calls that its model makes itself one after the other, so one before this has failed. Those
-            // that a script of its model makes, whose ids begin otherwise, may run beside them.
-            let own = |id: &str| id.starts_with("call_");
-            self.forget(|call| call.by == by && !call.answered && own(&call.id) && own(id));
             self.calls.push(Call::new(by, id, input));
-            self.assign();
         }
     }
 
@@ -208,7 +171,8 @@ impl Helpers {
         answer: &Value,
     ) -> Option<String> {
         let text = |from: &Value, name: &str| from[name].as_str().map(str::to_owned);
-        if is(tool, "interrupt_agent") || is(tool, "close_agent") {
+        let ends = ["interrupt_agent", "stop_agent", "close_agent"];
+        if ends.iter().any(|name| is(tool, name)) {
             return self.named(by, input["target"].as_str()?);
         }
         let mut call = if tool == THREAD {
@@ -230,27 +194,26 @@ impl Helpers {
             |helper: &&mut Helper| helper.call == id || call.helper.as_ref() == Some(&helper.id);
         if let Some(helper) = self.list.iter_mut().find(its) {
             helper.of(&call);
-            helper.maybe.clear();
             self.learned.insert(helper.id.clone());
-            self.forget(|call| call.id == id);
+            self.calls.retain(|call| call.id != id);
         } else if let Some(open) = self.calls.iter_mut().find(|call| call.id == id) {
             *open = call;
         } else if call.helper.is_some() {
             self.calls.push(call);
         }
-        self.assign();
+        self.settle();
         None
     }
 
     /// The turn of `by` is over, and with it its calls: one without an answer failed.
     pub(crate) fn over(&mut self, by: &str) {
-        self.forget(|call| call.by == by && !call.answered);
-        self.assign();
+        self.calls.retain(|call| call.by != by || call.answered);
+        self.settle();
     }
 
     /// No call will start a helper any more: their Codex has ended.
     pub(crate) fn end(&mut self) {
-        self.forget(|_| true);
+        (self.calls, self.unsure) = (Vec::new(), 0);
     }
 
     /// The helper at work that `by` names `target`, if that can be no other.
@@ -259,7 +222,9 @@ impl Helpers {
         let path = caller.map_or(Some("/root"), |helper| helper.name.as_deref());
         let path = path.map(|path| format!("{path}/{target}"));
         let is = |helper: &&Helper| {
+            // One that names itself ends its turn by itself, which a hook tells.
             helper.works()
+                && helper.id != by
                 && (helper.id == target
                     || helper
                         .name

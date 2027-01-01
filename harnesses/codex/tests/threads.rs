@@ -329,9 +329,9 @@ fn a_thread_settles_only_once_its_helpers_have() {
     assert_eq!(read["facts"]["steps"][0]["helper"], helper["helper"]);
 }
 
-/// A report wakes the helper it is for, and no hook tells of that. The answer from before is not the last.
+/// A helper's report wakes its thread, and no hook tells of that. The answer from before is not the last.
 #[test]
-fn a_helper_s_report_that_wakes_its_helper_is_waited_for() {
+fn a_helper_s_report_that_wakes_its_thread_is_waited_for() {
     let s = Session::new();
     s.start("Wake");
     s.until_helpers_work();
@@ -360,24 +360,23 @@ impl Session {
     }
 }
 
-/// No hook tells of its end, but the one of the call that interrupts it does. One of its steps is told of after that.
+/// No hook tells of its end, but the one of the call that interrupts it does. One of its steps is told of after that. One
+/// that names itself goes on to its own end.
 #[test]
 fn a_helper_that_another_interrupts_is_not_waited_for() {
-    let s = Session::new();
-    let thread = s.start("Family")["facts"]["thread"].clone();
-    assert_eq!(state(&s.wait()), "idle");
-    let helpers = s.helpers();
-    assert_eq!(helpers[0]["name"], "/root/one");
-    assert_eq!(helpers[0]["under"], thread);
-    assert_eq!(helpers[1]["name"], "/root/one/two");
-    assert_eq!(helpers[1]["under"], helpers[0]["helper"]);
-    assert_eq!(helpers[1]["state"], "interrupted");
-    let told = those(
-        &s.record(20_000),
-        &json!({"kind": "helper", "helper": helpers[1]["helper"]}),
-    )
-    .len();
-    assert_eq!(told, 1);
+    for tool in ["interrupt_agent", "stop_agent"] {
+        let s = Session::new();
+        let thread = s.start(&format!("Family {tool}"))["facts"]["thread"].clone();
+        assert_eq!(state(&s.wait()), "idle", "{tool}");
+        let helpers = s.helpers();
+        assert_eq!(helpers[0]["name"], "/root/one");
+        assert_eq!(helpers[0]["under"], thread);
+        assert_eq!(helpers[1]["name"], "/root/one/two");
+        assert_eq!(helpers[1]["under"], helpers[0]["helper"]);
+        let entries = s.record(20_000);
+        assert_eq!(ends(&entries, &helpers[0]["helper"]), ["idle"]);
+        assert_eq!(ends(&entries, &helpers[1]["helper"]), ["interrupted"]);
+    }
 }
 
 /// Helpers asked for at once can not be told apart, and a call that failed is none's.
@@ -390,17 +389,11 @@ fn who_started_a_helper_is_said_only_if_it_is_sure() {
     s.wait();
     let helpers = s.helpers();
     let named: Vec<_> = helpers.iter().map(|a| a["name"].as_str()).collect();
-    let [asks, inner, next, one] =
-        ["/root/asks", "/root/asks/in", "/root/next", "/root/one"].map(Some);
-    assert_eq!(
-        named,
-        [asks, None, None, None, None, inner, next, one],
-        "{helpers:#?}"
-    );
+    let [asks, next, one] = ["/root/asks", "/root/next", "/root/one"].map(Some);
+    assert_eq!(named, [asks, None, None, None, None, next, one]);
     let under: Vec<_> = helpers.iter().map(|a| &a["under"]).collect();
-    let (null, asks) = (&Value::Null, &helpers[0]["helper"]);
-    let by = &thread;
-    assert_eq!(under, [by, by, by, null, null, asks, by, by]);
+    let (by, none) = (&thread, &Value::Null);
+    assert_eq!(under, [by, by, by, none, none, by, by]);
 }
 
 #[test]
@@ -496,16 +489,14 @@ fn a_turn_is_recorded_to_end_once() {
     assert_eq!(ends(&entries, &s.helpers()[0]["helper"]), ["interrupted"]);
 }
 
-/// A hook's reader takes only so much.
+/// Codex cuts a command's, but not what an MCP server answered. This stand-in cuts nothing.
 #[test]
-fn a_step_with_a_huge_result_is_recorded_with_that_cut() {
+fn a_step_with_a_huge_result_ends_in_the_record_too() {
     let s = Session::new();
     s.start("Run head -c 17000000 /dev/zero | tr '\\0' x");
     s.wait();
-    let entries = s.record(20_000);
-    let done = those(&entries, &json!({"kind": "step", "state": "done"}));
-    let result = done[0]["result"].as_str().unwrap();
-    assert!(result.contains("[… 16970100 characters cut …]"));
+    let done = json!({"kind": "step", "state": "done", "result": "(too long to keep)"});
+    assert_eq!(those(&s.record(20_000), &done).len(), 1);
 }
 
 /// Its terminal hangs, or its client fails.

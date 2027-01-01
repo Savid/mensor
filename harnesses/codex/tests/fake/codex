@@ -38,8 +38,8 @@ def hook(event, label, **said):
     assert run.returncode == 0 and not run.stdout, run
 
 
-def begin(name, input, by="call_", **who):
-    call = {"tool_name": name, "tool_input": input, "tool_use_id": f"{by}{time.monotonic_ns()}"}
+def begin(name, input, **who):
+    call = {"tool_name": name, "tool_input": input, "tool_use_id": f"call_{time.monotonic_ns()}"}
     hook("PreToolUse", "pre_tool_use", **call, **who)
     return call
 
@@ -56,7 +56,7 @@ def tool(command, **who):
 
 
 def spawn(path, **by):
-    """Asks for an agent, as this one or another. Only calls that a script makes, whose ids are `by="exec-"`, overlap."""
+    """Asks for an agent, as this one or another."""
     return begin("collaborationspawn_agent", {"task_name": path.rpartition("/")[2], "message": "gAAAAA"}, **by)
 
 
@@ -73,8 +73,8 @@ def started(path):
     return who
 
 
-def interrupt(target, **by):
-    call = begin("collaborationinterrupt_agent", {"target": target}, **by)
+def interrupt(tool, target, **by):
+    call = begin("collaboration" + tool, {"target": target}, **by)
     done(call, json.dumps({"previous_status": "running"}), **by)
 
 
@@ -103,27 +103,23 @@ def agent(prompt):
         one = helper("/root/one")
         two = helper("/root/one/two", **one)
         begin("Bash", {"command": "sleep 60"}, **two)
-        interrupt("two", **one)
+        interrupt(rest, "two", **one)
         begin("Bash", {"command": "late"}, **two)
+        interrupt(rest, "/root/one", **one)
         report(one, "ONE")
         return "done"
     if word == "Pair":
         # Two asked for before either starts: by this one, and by it and another.
         asks = helper("/root/asks")
         for group, by in ("same", {}), ("other", asks):
-            calls = [(spawn("/root/x", by="exec-"), {}), (spawn("/root/y", by="exec-", **by), by)]
+            calls = [(spawn("/root/x"), {}), (spawn("/root/y", **by), by)]
             for call, caller in calls:
                 done(call, json.dumps({"task_name": "/root/?"}), **caller)
             for name in "xy":
                 report(started(f"/{group}/{name}"), "P")
-        # One of two fails, which has no answer: that shows once its agent makes the next call, or its turn is over.
-        call = spawn("/root/asks/in", **asks)
-        done(call, json.dumps({"task_name": "/root/asks/in"}), **asks)
-        spawn("/root/none")
-        started("/in")
         report(helper("/root/next"), "NEXT")
-        interrupt("in", **asks)
         report(asks, "ASKED")
+        # It fails, and has no answer.
         spawn("/root/none")
         return "done"
     if word == "Beside":

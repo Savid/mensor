@@ -16,7 +16,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::thread::{Thread, WHOLE, cap, plain};
+use crate::thread::Thread;
 
 /// The hooks: Codex's name of each, and the one its settings use for its trust.
 const HOOKS: [(&str, &str); 6] = [
@@ -31,7 +31,7 @@ const HOOKS: [(&str, &str); 6] = [
 const HOOK_S: u64 = 5;
 /// How long a hook tries to tell, and the daemon to hear it.
 const TELL: Duration = Duration::from_secs(1);
-/// The most a hook may say. Of more, as of a command that wrote a lot, each text is cut first.
+/// The most a hook may say. Of more, a tool's answer is left out.
 const SAID_MAX: u64 = 16 * 1024 * 1024;
 
 /// Codex's settings for one start: at each hook it runs `command`. Codex runs only a hook whose hash its settings trust,
@@ -58,14 +58,16 @@ pub(crate) fn settings(command: &str) -> Vec<String> {
 }
 
 /// What Codex runs as a hook: hands on what it is given to the daemon at `socket`, after the `number` of the terminal that
-/// Codex runs in. It prints nothing and never fails, so
-/// that it has no say in what Codex does.
+/// Codex runs in. It prints nothing and never fails, so that it has no say in what Codex does.
 pub fn tell(socket: Option<OsString>, number: Option<OsString>) {
     let told = || -> std::io::Result<()> {
         let mut said = Vec::new();
         std::io::stdin().read_to_end(&mut said)?;
         if said.len() as u64 > SAID_MAX {
-            said = cut(&said)?;
+            // Codex cuts what a command wrote, but not what an MCP server answered. The step has ended all the same.
+            let mut less: Value = serde_json::from_slice(&said)?;
+            less["tool_response"] = json!("(too long to keep)");
+            said = serde_json::to_vec(&less)?;
         }
         let mut daemon = UnixStream::connect(socket.unwrap_or_default())?;
         daemon.set_write_timeout(Some(TELL))?;
@@ -74,24 +76,6 @@ pub fn tell(socket: Option<OsString>, number: Option<OsString>) {
         daemon.write_all(&said)
     };
     let _ = told();
-}
-
-/// What a hook says, with its long texts cut as the record cuts them.
-fn cut(said: &[u8]) -> serde_json::Result<Vec<u8>> {
-    let mut said: Value = serde_json::from_slice(said)?;
-    for name in [
-        "prompt",
-        "tool_input",
-        "tool_response",
-        "last_assistant_message",
-    ] {
-        // So that the record does not cut it again.
-        let (text, cut) = cap(&plain(&said[name]), WHOLE - 100);
-        if cut {
-            said[name] = json!(text);
-        }
-    }
-    serde_json::to_vec(&said)
 }
 
 /// The session's threads, which the hooks keep up to date from a thread of their own.
@@ -150,7 +134,7 @@ fn lock(threads: &Mutex<Vec<Thread>>) -> MutexGuard<'_, Vec<Thread>> {
 fn said(hook: &UnixStream) -> Option<(usize, Value)> {
     hook.set_read_timeout(Some(TELL)).ok()?;
     let mut said = String::new();
-    hook.take(2 * SAID_MAX).read_to_string(&mut said).ok()?;
+    hook.take(SAID_MAX).read_to_string(&mut said).ok()?;
     let (number, said) = said.split_once('\n')?;
     Some((number.parse().ok()?, serde_json::from_str(said).ok()?))
 }

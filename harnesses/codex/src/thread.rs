@@ -16,7 +16,7 @@ use crate::terminal::Terminal;
 /// The most bytes of a step's input or result, where a few steps are told of.
 pub(crate) const CUT: usize = 300;
 /// The most characters of a text in the record.
-pub(crate) const WHOLE: usize = 30_000;
+const WHOLE: usize = 30_000;
 /// The most of a turn's last steps that are kept beside the record.
 pub(crate) const STEPS: usize = 50;
 
@@ -419,7 +419,7 @@ pub(crate) fn cap(text: &str, max: usize) -> (String, bool) {
     )
 }
 
-pub(crate) fn plain(value: &Value) -> String {
+fn plain(value: &Value) -> String {
     value
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned)

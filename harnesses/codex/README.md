@@ -54,8 +54,8 @@ halt it and run `codex resume ID`.
 ## The record
 
 `thread_record` gives all that a thread and the helpers under it did since the session began, as `entries` in `facts`,
-numbered from 1 with no gap. `next` is the number to go on from (`after`), and `last` that of the last entry: read until they
-are equal, and later on from there.
+numbered from 1 with no gap. `next` is the number to go on from (`after`), and `last` that of the last entry: read until
+they are equal, and later on from there.
 
 | `kind` | Fields |
 |---|---|
@@ -65,9 +65,10 @@ are equal, and later on from there.
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
 
 Each has its number `n`, and but for a lost one the time `at_ms` (Unix time), and the `helper` it is of unless it is the
-thread's own. A text longer than 30000 characters is cut in its middle, which says how much is missing. The record is a file
-without a name in the session's directory, as large as what was done, and goes with the session. It holds what Codex runs
-hooks for, which is not its web search.
+thread's own. A text longer than 30000 characters is cut in its middle, which says how much is missing; of a command's
+output Codex itself gives its hooks only what its model gets, which may be cut too. The record is a file without a name
+in the session's directory, as large as what was done, and goes with the session. It holds what Codex runs hooks for,
+which is not its web search.
 
 ## How it works
 
@@ -98,14 +99,15 @@ hooks for, which is not its web search.
 
 ## Helpers under a thread
 
-Helpers are the agents that a thread's Codex starts, and that those start. The hooks tell each one's id, steps and answer. Who started it, by what `name`, comes from another hook, that of the call
-that started it, and nothing in one names the other. So they are put together only where it cannot be otherwise; of helpers
-that were started at once, `name` or `under` may be missing, and may come later. The `task` is mostly missing: Codex encrypts
-what helpers write to each other.
+Helpers are the agents that a thread's Codex starts, and that those start. The hooks tell each one's id, steps and
+answer. Who started it, by what `name`, comes from another hook, that of the call that started it, and nothing in one
+names the other. So a helper has a `name` only if just one call was open as it started, or the call's answer has its id,
+and `under` also if all that were open are the same one's. Either may come later. The `task` is mostly missing: Codex
+encrypts what helpers write to each other.
 
-A helper that another interrupts is known to rest by the hook of that call, if it is sure which is meant. Nothing tells of
-one that was interrupted otherwise, as by hand in the window: its thread stays `helpers_working`, with its answer there to
-read, until a halt.
+A helper that another interrupts is known to rest by the hook of that call, if it is sure which is meant. Nothing tells
+of one that was interrupted otherwise, as by hand in the window: its thread stays `helpers_working`, with its answer
+there to read, until a halt.
 
 A thread that Codex starts beside this one, with its window's own tool, counts as a helper under it.
 
