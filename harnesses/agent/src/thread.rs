@@ -18,6 +18,8 @@ use crate::terminal::{Screen, Terminal};
 
 /// The most bytes of a step's input or result, where a few steps are told of.
 pub(crate) const CUT: usize = 300;
+/// The most files that a step names.
+const FILES: usize = 100;
 /// The most characters of a text in the record.
 const WHOLE: usize = 30_000;
 /// What became of a question that was open then.
@@ -50,7 +52,10 @@ pub(crate) struct Step {
     #[serde(skip)]
     id: String,
     does: Does,
+    #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
     tool: String,
     /// `running` or `done`; `unfinished` if the turn ended first.
     state: &'static str,
@@ -376,6 +381,7 @@ impl Thread {
             id: call.id,
             does: call.does,
             subject: clip(&call.subject, CUT).to_owned(),
+            files: call.files.into_iter().take(FILES).collect(),
             tool: call.tool,
             state: "running",
             input: clip(&input, CUT).to_owned(),

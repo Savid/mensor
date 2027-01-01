@@ -25,7 +25,7 @@ use harness_kit::reply::cap;
 use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, caller};
 use serde_json::{Value, json};
 
-use agent::{AGENTS, About, Agent, NAMES, Options, Shown, Skip};
+use agent::{AGENTS, About, Agent, NAMES, Shown, Skip};
 use helpers::Helper;
 use hooks::Desk;
 use questions::{Open, Questions};
@@ -58,10 +58,6 @@ const PAGE: u64 = 20_000;
 const PAGE_MAX: u64 = 1_000_000;
 /// Where the terminals' sessions are, each in a folder of its own.
 const TERMINALS: &str = "tty";
-/// Where an agent's trial works, what it is asked, and how long it may take.
-const TRIAL: &str = "trial";
-const TRIAL_PROMPT: &str = "Answer with the one word: ready";
-const TRIAL_MAX: Duration = Duration::from_mins(1);
 /// So many have room for their sockets' paths.
 const TERMINALS_MAX: usize = 999_999;
 /// Said when what was asked for is not done, as nobody would know of it.
@@ -113,21 +109,12 @@ impl Harness for Agents {
 the rights of the user: start one, follow it up, answer what it asks, wait for its answer.";
     const STOPS: &'static str = "End this session, and with it every thread's agent and all it started. Each agent's own program still has its threads.";
 
-    const SCRATCH: &'static [&'static str] = &[TERMINALS, TRIAL];
+    const SCRATCH: &'static [&'static str] = &[TERMINALS];
 
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread's id.", 1, 80);
         let prompt = |name, about| Field::text(name, about, 1, 20_000).required();
         let agent = || Field::choice("agent", "The agent that works.", &NAMES).required();
-        let options = || {
-            Field::texts(
-                "options",
-                "Options of that agent, each as NAME=VALUE, such as effort=low: `agents` lists them. What is not given is as the \
-user has set it.",
-                OPTIONS,
-                (1, 200),
-            )
-        };
         let chars = |most| {
             Field::int(
                 "chars",
@@ -141,12 +128,9 @@ user has set it.",
 `thread_answer` answers."),
             Spec::new(
                 "agent_check",
-                "Say whether an agent can work here: its program is found, new enough and logged in, and with `trial` it gives an answer, \
-which its model may refuse. If it cannot, why, in the program's own words.",
+                "Say whether an agent's program is here and new enough, and whether it says that it is logged in, which not every model needs. Only a thread shows that it works.",
             )
             .field(agent())
-            .field(options())
-            .field(Field::flag("trial", "Ask it for a word too, as a thread would be asked, for a minute at most. That uses a little of the account."))
             .operand("agent"),
             Spec::new(
                 "thread_start",
@@ -156,7 +140,8 @@ answers at once with the thread; then `thread_wait` for it.",
             .field(agent())
             .field(prompt("prompt", "The task, whole: the agent sees this and the folder, and nothing of this conversation."))
             .field(Field::line("folder", "The folder to work in, as an absolute path.", 1, 1000).required())
-            .field(options())
+            .field(Field::texts("options", "Options of that agent, each as NAME=VALUE, such as effort=low: `agents` lists them. What is not given is as the \
+user has set it.", OPTIONS, (1, 200)))
             .operand("prompt"),
             Spec::new(
                 "thread_send",
@@ -279,7 +264,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
         let named = || self.find(args.text("thread").unwrap_or_default());
         match command {
             "agents" => self.agents(),
-            "agent_check" => self.check(args),
+            "agent_check" => self.check(args.text("agent").unwrap_or_default()),
             "thread_start" => self.start(args),
             "thread_wait" => self.telling(|all| all.wait(args)),
             "thread_answer" => self.give(args),
@@ -324,18 +309,19 @@ impl Agents {
         threads.iter().position(|t| t.id == id).ok_or(UNKNOWN)
     }
 
-    /// The agent that `args` name, and its options there.
-    fn chosen(&self, args: &Args) -> Result<(&'static dyn Agent, Options), String> {
-        let name = args.text("agent").unwrap_or_default();
+    /// The agent of that `name`, if it may work.
+    fn allowed(&self, name: &str) -> Result<&'static dyn Agent, String> {
         let agent = agent::named(name).filter(|_| self.allowed.contains(&name));
-        let agent =
-            agent.ok_or_else(|| format!("this session's policy allows no agent {name:?}"))?;
-        Ok((agent, agent.about().options(&args.texts("options"))?))
+        agent.ok_or_else(|| format!("this session's policy allows no agent {name:?}"))
     }
 
     fn start(&mut self, args: &Args) -> Reply {
-        let (agent, options) = match self.chosen(args) {
-            Ok(chosen) => chosen,
+        let agent = match self.allowed(args.text("agent").unwrap_or_default()) {
+            Ok(agent) => agent,
+            Err(why) => return Reply::refused(why),
+        };
+        let options = match agent.about().options(&args.texts("options")) {
+            Ok(options) => options,
             Err(why) => return Reply::refused(why),
         };
         let prompt = args.text("prompt").unwrap_or_default();
@@ -353,20 +339,6 @@ impl Agents {
                 ));
             }
         };
-        match self.begin(agent, folder, options, &entry) {
-            Ok((at, skipped)) => self.told(at, "started", skipped),
-            Err(why) => Reply::error(why),
-        }
-    }
-
-    /// Starts a thread: where it is, and what its agent asked and went on without.
-    fn begin(
-        &mut self,
-        agent: &'static dyn Agent,
-        folder: PathBuf,
-        options: Options,
-        entry: &str,
-    ) -> Result<(usize, Option<Skip>), String> {
         let at = {
             let mut threads = self.desk.threads();
             let record = Record::new(self.log.clone());
@@ -374,7 +346,7 @@ impl Agents {
             threads.push(Thread::new(agent, folder, options, questions, record));
             threads.len() - 1
         };
-        let run = match self.run(at, entry) {
+        let run = match self.run(at, &entry) {
             // Nobody has its id, so nobody could follow or halt it.
             Ok(_) if caller::gone() => Err(match self.end(at, None) {
                 Ok(_) => GONE.to_owned(),
@@ -382,64 +354,39 @@ impl Agents {
             }),
             run => run,
         };
-        if run.is_err() {
-            self.forget(at);
+        match run {
+            Ok(skipped) => self.told(at, "started", skipped),
+            Err(why) => {
+                let mut threads = self.desk.threads();
+                // One that could not be ended stays, to be halted.
+                if threads[at].terminal.is_none() {
+                    threads.remove(at);
+                }
+                Reply::error(why)
+            }
         }
-        run.map(|skipped| (at, skipped))
     }
 
-    /// Takes the thread at `at` off the list. One that could not be ended stays, to be halted.
-    fn forget(&self, at: usize) {
-        let mut threads = self.desk.threads();
-        if threads[at].terminal.is_none() {
-            threads.remove(at);
-        }
-    }
-
-    /// Whether an agent can work here, by its program's words, and with `trial` by its answer.
-    fn check(&mut self, args: &Args) -> Reply {
-        let (agent, options) = match self.chosen(args) {
-            Ok(chosen) => chosen,
+    /// What the program of the agent of that `name` says of itself.
+    fn check(&self, name: &str) -> Reply {
+        let agent = match self.allowed(name) {
+            Ok(agent) => agent,
             Err(why) => return Reply::refused(why),
         };
-        let (mut facts, mut why) = check::check(agent.about());
-        if why.is_none() && args.flag("trial") {
-            match self.trial(agent, options) {
-                Ok(reply) => facts["reply"] = json!(reply),
-                Err(refused) => why = Some(refused),
-            }
-        }
+        let (facts, why) = check::check(agent.about());
         let title = agent.about().title;
         match why {
-            None => Reply::new(Reason::Done, "").view(format!("{title} can work here")),
             Some(why) => Reply::new(Reason::Changed, format!("{title} cannot work here")).view(why),
+            None => Reply::new(Reason::Done, "").view(format!(
+                "{title} {} is here{}",
+                facts["version"].as_str().unwrap_or_default(),
+                match facts["login"].as_str() {
+                    Some(words) => format!(", and says of its login: {words}"),
+                    None => ", and logged in".to_owned(),
+                }
+            )),
         }
         .facts(&facts)
-    }
-
-    /// Asks the agent for a word, in a thread that is ended again: its answer, or why there is none.
-    fn trial(&mut self, agent: &'static dyn Agent, options: Options) -> Result<String, String> {
-        let folder = self.dir.join(TRIAL);
-        let made = std::fs::create_dir_all(&folder).and_then(|()| folder.canonicalize());
-        let folder = made.map_err(|e| format!("{}: {e}", folder.display()))?;
-        let (at, _) = self.begin(agent, folder, options, &agent.entry(TRIAL_PROMPT)?)?;
-        self.stops(&[at], Instant::now() + TRIAL_MAX);
-        let said = {
-            let thread = &self.desk.threads()[at];
-            match (&thread.window, thread.state) {
-                (Some(asks), _) => Err(asks.clone()),
-                (None, State::Idle) => Ok(thread.reply.clone()),
-                (None, State::Error) => Err(thread.error.clone()),
-                _ => Err(format!(
-                    "it gave no answer within {} s",
-                    TRIAL_MAX.as_secs()
-                )),
-            }
-        };
-        let ended = self.end(at, None);
-        self.forget(at);
-        ended.map_err(|still| format!("its trial could not be ended: {still}"))?;
-        said
     }
 
     fn send(&mut self, at: usize, text: &str) -> Reply {
@@ -507,7 +454,7 @@ impl Agents {
                 "{} ran none of this harness's hooks within {} s, so it cannot be followed; this harness needs {}",
                 agent.about().title,
                 TAKE.as_secs(),
-                agent.about().needs
+                agent.about().needs()
             ),
             Err(why) => why,
         };
@@ -608,20 +555,12 @@ impl Agents {
         };
         let until =
             Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS));
-        match self.stops(&among, until) {
-            Some(stops) => self.answer(&among, &stops, args),
-            None => Reply::new(Reason::Bound, "the wait was cut short"),
-        }
-    }
-
-    /// Waits until `until` for those of `among` that end a wait; nothing once nobody waits for the reply any more.
-    fn stops(&mut self, among: &[usize], until: Instant) -> Option<BTreeSet<usize>> {
         let mut look = Instant::now();
         loop {
             // Those that end the wait.
             let mut stops = BTreeSet::new();
             if Instant::now() >= look {
-                for &at in among {
+                for &at in &among {
                     // One that cannot be looked at says so, and may still tell of its end by its hooks.
                     let _ = self.watch(at);
                     if Instant::now() >= until {
@@ -630,7 +569,7 @@ impl Agents {
                 }
                 look = Instant::now() + WATCH;
             }
-            for &at in among {
+            for &at in &among {
                 let thread = &self.desk.threads()[at];
                 let asks = !thread.questions.open.is_empty();
                 if asks || thread.window.is_some() || thread.settled() {
@@ -638,10 +577,10 @@ impl Agents {
                 }
             }
             if !stops.is_empty() || Instant::now() >= until {
-                return Some(stops);
+                return self.answer(&among, &stops, args);
             }
             if !self.desk.news(until.min(look)) {
-                return None;
+                return Reply::new(Reason::Bound, "the wait was cut short");
             }
         }
     }

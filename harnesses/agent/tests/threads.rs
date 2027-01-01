@@ -870,29 +870,21 @@ fn an_agent_says_what_it_takes_and_nothing_else_is_passed_on() {
     assert_eq!(started["facts"]["options"], options);
 }
 
+/// A model of another provider may need no login, so only the version decides.
 #[test]
-fn a_check_says_whether_an_agent_can_work_and_why_not() {
-    let check = |env: &[(&'static str, &'static str)], trial: bool| {
-        let s = Session::with(env);
-        let said = s.ask("agent_check", json!({"agent": "codex", "trial": trial}));
-        assert_eq!(view(&s.ask("threads", json!({}))), "no threads");
-        said
+fn a_check_says_what_the_agent_s_program_says_of_itself() {
+    let check = |env: &[(&'static str, &'static str)]| {
+        Session::with(env).ask("agent_check", json!({"agent": "codex"}))
     };
-    let well = check(&[], true);
-    assert_eq!(reason(&well), "done", "{well}");
-    assert_eq!(
-        well["facts"],
-        json!({"agent": "codex", "version": "0.180.0", "logged_in": true, "reply": "ready"})
-    );
-    for (env, why) in [
-        (("FAKE_VERSION", "0.179.9"), "needs Codex 0.180.0 or later"),
-        (("FAKE_LOGIN", "none"), "not logged in: Not logged in"),
-        (("FAKE_MODEL", "refused"), "The model cannot be reached."),
-    ] {
-        let ill = check(&[env], env.0 == "FAKE_MODEL");
-        assert_eq!(reason(&ill), "changed", "{ill}");
-        assert!(view(&ill).ends_with(why), "{ill}");
-    }
+    let facts = json!({"agent": "codex", "version": "0.180.0", "logged_in": true});
+    let well = check(&[]);
+    assert_eq!((reason(&well), &well["facts"]), ("done", &facts));
+    let facts = json!({"agent": "codex", "version": "0.180.0", "logged_in": false, "login": "Not logged in"});
+    let out = check(&[("FAKE_LOGIN", "none")]);
+    assert_eq!((reason(&out), &out["facts"]), ("done", &facts));
+    let old = check(&[("FAKE_VERSION", "0.179.9")]);
+    assert_eq!(reason(&old), "changed", "{old}");
+    assert!(view(&old).ends_with("needs Codex 0.180.0 or later"));
 }
 
 #[test]

@@ -41,7 +41,6 @@ The user can review them by running `codex` there.",
 pub(crate) const ABOUT: About = About {
     name: "codex",
     title: "Codex",
-    needs: "Codex 0.180.0 or later",
     oldest: [0, 180, 0],
     version: &["codex", "--version"],
     login: &["codex", "login", "status"],
@@ -164,6 +163,10 @@ impl Agent for Codex {
             "PreToolUse" if let Some(asks) = asks(&tool, &input) => Event::Asks(asks),
             "PreToolUse" => {
                 let (does, subject) = does(&tool, &input);
+                let files = match does {
+                    Does::Change => files(input["command"].as_str().unwrap_or_default()),
+                    _ => Vec::new(),
+                };
                 let starts = is(&tool, "spawn_agent").then(|| start(&id, &input, &Value::Null));
                 if input["message"].as_str().is_some_and(encrypted) {
                     input["message"] = json!("(encrypted by Codex)");
@@ -172,6 +175,7 @@ impl Agent for Codex {
                     id,
                     does,
                     subject,
+                    files,
                     tool,
                     input,
                     starts,
@@ -271,7 +275,7 @@ fn options(text: &str) -> bool {
     options() == Some(true)
 }
 
-/// What a call of `tool` does, and to what.
+/// What a call of `tool` does, and to what, as far as that is known.
 fn does(tool: &str, input: &Value) -> (Does, String) {
     let command = input["command"].as_str().unwrap_or_default();
     if let Some(name) = tool.strip_prefix("mcp__") {
@@ -286,24 +290,25 @@ fn does(tool: &str, input: &Value) -> (Does, String) {
         return (Does::Command, command.to_owned());
     }
     if tool == "apply_patch" {
-        let files = command.lines().filter_map(|line| {
-            let (what, file) = line.strip_prefix("*** ")?.split_once(": ")?;
-            ["Add File", "Update File", "Delete File", "Move to"]
-                .contains(&what)
-                .then_some(file)
-        });
-        return (Does::Change, files.collect::<Vec<_>>().join(", "));
+        return (Does::Change, String::new());
     }
     let groups = ["collaboration", "multi_agent_v1"];
-    let own = groups.iter().find_map(|group| tool.strip_prefix(group));
-    if own.is_none() && tool != "spawn_agent" {
-        return (Does::Other, tool.to_owned());
+    if tool != "spawn_agent" && !groups.iter().any(|group| tool.starts_with(group)) {
+        return (Does::Other, String::new());
     }
     let named = text(input, "task_name").or(text(input, "target"));
-    (
-        Does::Helper,
-        named.unwrap_or_else(|| own.unwrap_or(tool).to_owned()),
-    )
+    (Does::Helper, named.unwrap_or_default())
+}
+
+/// The files that a patch names.
+fn files(patch: &str) -> Vec<String> {
+    let files = patch.lines().filter_map(|line| {
+        let (what, file) = line.strip_prefix("*** ")?.split_once(": ")?;
+        ["Add File", "Update File", "Delete File", "Move to"]
+            .contains(&what)
+            .then(|| file.to_owned())
+    });
+    files.collect()
 }
 
 /// What a call of `tool` asks the user, if it does.

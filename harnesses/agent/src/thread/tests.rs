@@ -497,33 +497,28 @@ fn a_step_says_what_it_does_and_to_what() {
     let run = |command: &str| json!({"command": command});
     for (tool, input, does, subject) in [
         ("Bash", run("ls -l"), "command", "ls -l"),
-        ("apply_patch", run(patch), "change", "a b.rs, c.rs, d"),
+        ("apply_patch", run(patch), "change", ""),
         (
             "collaborationspawn_agent",
             json!({"task_name": "one"}),
             "helper",
             "one",
         ),
-        ("collaborationwait_agent", json!({}), "helper", "wait_agent"),
+        ("collaborationwait_agent", json!({}), "helper", ""),
         (
             "mcp__docs__find_page",
             json!({"id": 1}),
             "tool",
             "docs find_page",
         ),
-        (
-            "view_image",
-            json!({"path": "x.png"}),
-            "other",
-            "view_image",
-        ),
+        ("view_image", json!({"path": "x.png"}), "other", ""),
     ] {
         t.begin(tool, &input, &json!({}));
         let step = json!(t.thread.steps.back().unwrap());
-        assert_eq!(
-            (&step["does"], &step["subject"]),
-            (&json!(does), &json!(subject))
-        );
+        assert_eq!(step["does"], does);
+        assert_eq!(step["subject"].as_str().unwrap_or_default(), subject);
+        let files = json!(["a b.rs", "c.rs", "d"]);
+        assert_eq!(step["files"] == files, does == "change", "{step}");
     }
 }
 

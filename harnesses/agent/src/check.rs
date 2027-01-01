@@ -1,4 +1,4 @@
-//! Whether an agent's program can be used here: found, new enough and logged in, as it says itself.
+//! What an agent's program says of itself: whether it is here, new enough and logged in.
 
 use std::io::{ErrorKind, Read as _, pipe};
 use std::process::{Command, Stdio};
@@ -28,16 +28,19 @@ pub(crate) fn check(about: &About) -> (Value, Option<String>) {
     };
     facts["version"] = json!(version.map(|part| part.to_string()).join("."));
     if version < about.oldest {
-        return (facts, Some(format!("this harness needs {}", about.needs)));
+        return (facts, Some(format!("this harness needs {}", about.needs())));
     }
     let (logged_in, words) = match ask(about.login) {
         Ok(said) => said,
         Err(why) => return (facts, Some(why)),
     };
+    // A model of another provider may need no login.
     facts["logged_in"] = json!(logged_in);
-    // If it is, its words may hold part of a key.
-    let why = (!logged_in).then(|| format!("{} is not logged in: {words}", about.title));
-    (facts, why)
+    if !logged_in {
+        // Of one that is, they may hold part of a key.
+        facts["login"] = json!(words);
+    }
+    (facts, None)
 }
 
 /// Runs `argv`: whether it succeeded, and what it said.

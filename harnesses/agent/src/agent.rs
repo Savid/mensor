@@ -43,7 +43,9 @@ pub(crate) trait Agent: Debug + Sync {
     fn row<'a>(&self, screen: &'a Screen) -> &'a str;
 
     /// What its window says of why its last turn ended without an answer.
-    fn error(&self, screen: &Screen) -> Option<String>;
+    fn error(&self, _screen: &Screen) -> Option<String> {
+        None
+    }
 
     /// What a hook said; nothing if that does not matter.
     fn hear(&self, said: Value) -> Option<Heard>;
@@ -61,11 +63,9 @@ pub(crate) struct About {
     /// Its name in a request and in facts, and in a sentence.
     pub(crate) name: &'static str,
     pub(crate) title: &'static str,
-    /// The program, and from which version on it can be followed.
-    pub(crate) needs: &'static str,
-    /// That version.
+    /// The version from which on it can be followed.
     pub(crate) oldest: [u32; 3],
-    /// The command line that says its version, and the one that fails, and says why, unless it is logged in.
+    /// The command line that says its version, and the one that fails, and says why, unless a login is stored.
     pub(crate) version: &'static [&'static str],
     pub(crate) login: &'static [&'static str],
     /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
@@ -86,6 +86,11 @@ pub(crate) struct Setting {
 }
 
 impl About {
+    pub(crate) fn needs(&self) -> String {
+        let [major, minor, patch] = self.oldest;
+        format!("{} {major}.{minor}.{patch} or later", self.title)
+    }
+
     pub(crate) fn facts(&self) -> Value {
         let options = self.options.iter().map(|option| {
             let mut facts = json!({"name": option.name, "about": option.about});
@@ -97,7 +102,7 @@ impl About {
         json!({
             "agent": self.name,
             "title": self.title,
-            "needs": self.needs,
+            "needs": self.needs(),
             "options": options.collect::<Vec<_>>(),
             "asks": self.asks,
         })
@@ -197,8 +202,10 @@ pub(crate) enum Event {
 pub(crate) struct Call {
     pub(crate) id: String,
     pub(crate) does: Does,
-    /// What it does that to: a command, the names of files, a helper, a server and its tool.
+    /// What it does that to, if that is known: a command, a helper, a server and its tool.
     pub(crate) subject: String,
+    /// The names of the files that it changes.
+    pub(crate) files: Vec<String>,
     /// The agent's own name for it.
     pub(crate) tool: String,
     pub(crate) input: Value,

@@ -119,8 +119,6 @@ def agent(prompt):
         who = helper("/root/one")
         report(who, ask([COLOR], **who))
         return "done"
-    if word == "Answer" and os.environ.get("FAKE_MODEL") != "refused":
-        return "ready"
     if word == "Quiz":
         return "asked"
     if word == "Steps":
