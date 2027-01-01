@@ -731,14 +731,11 @@ fn service(folder: &Path) -> io::Result<String> {
 /// The process launchd runs as the job `service`. launchd names the same pid
 /// before and after it is looked at, and starts a job once, so the pid was
 /// the job's throughout.
-fn keeper(service: &str, deadline: Instant) -> io::Result<sys::Process> {
+fn keeper(service: &str, deadline: Instant) -> io::Result<Process> {
     loop {
         if let Some(pid) = pid_of(service, deadline)?
-            && let Some(process) = sys::look(pid)?
+            && let Some(process) = with_child(pid)?
             && pid_of(service, deadline)? == Some(pid)
-            // launchd's own helper becomes the program by an exec, which
-            // changes its version.
-            && sys::look(pid)? == Some(process)
         {
             return Ok(process);
         }
@@ -747,6 +744,19 @@ fn keeper(service: &str, deadline: Instant) -> io::Result<sys::Process> {
         }
         sleep(Duration::from_millis(5));
     }
+}
+
+/// The process `pid`, once it has a child. A job's is launchd's own helper at
+/// first, which becomes this program by an exec and changes its version so:
+/// known by the one before, it could not be signalled, nor seen to run. Only
+/// this program starts a child, and it execs nothing more.
+fn with_child(pid: i32) -> io::Result<Option<Process>> {
+    let Some(process) = look(pid)? else {
+        return Ok(None);
+    };
+    let job = processes(Some(process.coalition))?;
+    let has_child = job.iter().any(|other| other.parent == pid);
+    Ok((has_child && look(pid)? == Some(process)).then_some(process))
 }
 
 fn pid_of(service: &str, deadline: Instant) -> io::Result<Option<i32>> {
@@ -915,4 +925,31 @@ fn odd(what: &str) -> io::Error {
 
 fn late(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_is_known_by_what_it_is_once_it_runs_its_program() {
+        // As launchd's helper does, which becomes the program a while later.
+        let helper = "select undef, undef, undef, 0.5; exec '/bin/sh', '-c', 'sleep 5 & wait'";
+        let helper = Command::new("/usr/bin/perl").args(["-e", helper]).spawn();
+        let mut helper = helper.unwrap();
+        let pid = i32::try_from(helper.id()).unwrap();
+        let deadline = Instant::now() + STARTING;
+        let found = loop {
+            if let Some(process) = with_child(pid).unwrap() {
+                break process;
+            }
+            assert!(Instant::now() < deadline, "its child was never seen");
+            sleep(Duration::from_millis(5));
+        };
+        // Longer than the helper takes.
+        sleep(Duration::from_secs(1));
+        assert_eq!(look(pid).unwrap(), Some(found));
+        assert!(found.kill().unwrap());
+        helper.wait().unwrap();
+    }
 }
