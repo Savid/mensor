@@ -116,13 +116,27 @@ fn next(mut accept: impl FnMut() -> std::io::Result<UnixStream>) -> UnixStream {
     }
 }
 
+/// What a hook says until a given time, however it comes.
+struct Until<'a>(&'a UnixStream, Instant);
+
+impl Read for Until<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        let left = Timespec::try_from(left).unwrap_or_default();
+        if poll(&mut [PollFd::new(self.0, PollFlags::IN)], Some(&left))? == 0 {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.0.read(into)
+    }
+}
+
 /// The number of the terminal a hook speaks of, and what it says, whole; nothing if it is not JSON.
 fn said(hook: &UnixStream) -> Option<(usize, Value)> {
-    // macOS refuses that once the other end has closed, and nothing is waited for then.
-    let _ = hook.set_read_timeout(Some(TELL));
     let mut said = String::new();
     // The number and the end of its line come first.
-    hook.take(SAID_MAX + 64).read_to_string(&mut said).ok()?;
+    (Until(hook, Instant::now() + TELL).take(SAID_MAX + 64))
+        .read_to_string(&mut said)
+        .ok()?;
     let (number, said) = said.split_once('\n')?;
     Some((number.parse().ok()?, serde_json::from_str(said).ok()?))
 }
@@ -159,5 +173,19 @@ mod tests {
             Ok(UnixStream::pair()?.0)
         });
         assert!(began.elapsed() >= 3 * ACCEPT_AGAIN);
+    }
+
+    #[test]
+    fn a_hook_that_goes_on_and_on_holds_up_no_other_for_long() {
+        let (hook, mut other) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            while other.write_all(b"1").is_ok() {
+                std::thread::sleep(TELL / 5);
+            }
+        });
+        let (heard, began) = (std::sync::mpsc::channel(), Instant::now());
+        std::thread::spawn(move || heard.0.send(said(&hook).is_none()));
+        assert_eq!(heard.1.recv_timeout(3 * TELL), Ok(true));
+        assert!(began.elapsed() >= TELL);
     }
 }
