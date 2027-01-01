@@ -3,7 +3,7 @@
 //! idempotent, and the startup policy is declared and held to: a request with another is refused.
 //! `harness-kit-conformance <binary>` runs it; a harness's tests can call [`check`].
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,10 +60,17 @@ fn run_with(bin: &Path, args: &[&str], stdin: Stdio) -> Result<Ran, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
+    // Read as it comes: where a user has many pipes open, one holds as little as 8 KiB, and a schema is longer.
+    let said = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            stdout.read_to_end(&mut said).map(|_| said)
+        })
+    });
     let deadline = Instant::now() + RUN_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill();
@@ -74,11 +81,14 @@ fn run_with(bin: &Path, args: &[&str], stdin: Stdio) -> Result<Ran, String> {
             }
             Err(e) => return Err(e.to_string()),
         }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    };
+    let said = said
+        .and_then(|said| said.join().ok())
+        .unwrap_or_else(|| Ok(Vec::new()));
+    let said = said.map_err(|e| format!("what {args:?} said: {e}"))?;
     Ok(Ran {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&said).into_owned(),
     })
 }
 
@@ -581,6 +591,13 @@ pub fn binary_from_args(args: &[String]) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_says_more_than_a_pipe_holds_ends() {
+        let much = ["-c", "head -c 200000 /dev/zero"];
+        let ran = run(Path::new("/bin/sh"), &much).unwrap();
+        assert_eq!((ran.code, ran.stdout.len()), (0, 200_000));
+    }
 
     #[test]
     fn bounds_and_probe_values_follow_the_schema() {
