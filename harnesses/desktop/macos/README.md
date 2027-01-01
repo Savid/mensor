@@ -97,9 +97,14 @@ can start a terminal and run commands.
   click in a screenshot reaches them.
 - **Windows.** `state` lists windows apart from `running_apps`, which may have
   none, and adds `frontmost_app`, `menu_bar`, `focused_role` and a `dialog` or
-  sheet. Titles can be missing without Screen Recording. `close` presses the
-  window's own close button and leaves a save sheet open. Two windows of one
-  application with the same bounds cannot be told apart, and are refused.
+  sheet. In front is the window that has the keyboard, by what accessibility says:
+  a list of suggestions that its application opens above it is not, so a line goes
+  on under one, and only a click where the list is counts as changed. If
+  accessibility says late that another window has it, a key can still go to the
+  one that had it a moment before. Titles can be missing without Screen Recording.
+  `close` presses the window's own close button and leaves a save sheet open. Two
+  windows of one application with the same bounds cannot be told apart, and are
+  refused.
 - **Pages.** `browser_state` reads one HTTP(S) page: headings, text and up to 64
   links, without the query and fragment of its URL. It does not list buttons and
   fields. Only a link that is exposed at one of five points can be activated.
@@ -114,10 +119,12 @@ can start a terminal and run commands.
   (`kCGAnyInputEventType`) starts again at what programs post too: do not ask it.
   Trackpad gestures other than scrolling, and media keys, have no clock.
 - **Input.** A pointer action also needs the same stack of windows over its
-  target, and a key or line the same focused element, unchanged but for a caret.
-  Return needs the whole window so. Chords use US key positions, with `primary` as Command.
-  Log out, lock and Force Quit are refused; other global shortcuts, such as
-  Command-Space, are not. There is no `drag`.
+  target, and a key or line the same focused element, unchanged but for a caret,
+  which may be at most 5 points wide beside a click. Return needs the whole window
+  so. Where macOS names no focused element, as in a game that draws itself, no
+  keys go at all. Chords use US key positions, with `primary` as Command. Log out,
+  lock and Force Quit are refused; other global shortcuts, such as Command-Space,
+  are not. There is no `drag`.
 - **Launching.** `launch` and `navigate` take a bundle ID from `apps`, or a name
   that fits exactly one permitted application. The list limits these two
   commands only: a click can reach the Dock.

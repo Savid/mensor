@@ -329,6 +329,20 @@ Atspi.init()
         self.begin()
         self.call("click", "changed", frame=self.shot(), x=104, y=100)
 
+    def test_a_caret_beside_a_click_is_no_change_but_a_button_is(self):
+        for shape, expect in [((120, 90, 122, 108), "done"), ((120, 90, 126, 124), "done"),
+                              ((120, 90, 132, 108), "changed"), ((120, 0, 122, 240), "changed")]:
+            self.begin(display=DISPLAY.replace("(120, 90, 285, 200)", str(shape)))
+            self.call("click", expect, frame=self.shot(), x=110, y=100)
+        # What makes a 6 of a 5, a + of a -, and 5.0 of 50, then a letter as narrow as a caret, and a tint.
+        for paint in ['im.paste("white", (120, 96, 121, 99))',
+                      'im.paste("white", (120, 92, 121, 96)); im.paste("white", (120, 97, 121, 101))',
+                      'im.paste("white", (120, 100, 122, 102))',
+                      'im.paste("white", (120, 90, 121, 100)); im.paste("white", (124, 90, 125, 100))',
+                      'im.paste((1, 1, 1), (100, 90, 140, 110))']:
+            self.begin(display=DISPLAY.replace('im.paste("white", (120, 90, 285, 200))', paint))
+            self.call("click", "changed", frame=self.shot(), x=110, y=100)
+
     def test_common_key_names_reach_every_backend_as_xkb_names(self):
         chords = {"Enter": ["Return"], "ArrowDown": ["Down"], "PageDown": ["Page_Down"], "F5": ["F5"],
                   "Control+A": ["Control_L", "a"], "A": ["Shift_L", "a"], "cmd+-": ["Super_L", "minus"]}

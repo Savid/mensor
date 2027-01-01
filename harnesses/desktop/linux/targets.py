@@ -133,8 +133,30 @@ def same_region(before, now, points):
     if now.size != before.size or not points:
         return False
     xs, ys = zip(*points)
-    box = (min(xs)-16, min(ys)-16, max(xs)+17, max(ys)+17)
-    return before.crop(box).tobytes() == now.crop(box).tobytes()
+    def around(margin):
+        box = (min(xs)-margin, min(ys)-margin, max(xs)+margin+1, max(ys)+margin+1)
+        return before.crop(box), now.crop(box)
+
+    was, is_now = around(16)
+    # The edge of something wide, just within reach, is as narrow as a caret there, but not with more around it.
+    # Nor does a caret go through all of that, as a divider or a scrollbar does, or is it as low as what
+    # makes another digit or sign of one.
+    return was.tobytes() == is_now.tobytes() or only_a_caret(*around(24), 6, range(12, 49))
+
+
+def only_a_caret(before, now, width, heights):
+    """Whether all that differs is a blinking caret, up to `width` pixels wide and of one of `heights`, or nothing."""
+    from PIL import ImageChops
+    delta = ImageChops.difference(now, before)
+    box = delta.getbbox()
+    if box is None:
+        return True
+    if box[2] - box[0] > width or box[3] - box[1] not in heights:
+        return False
+    # A caret fills its bounds. Another letter, or a marker that moved, does not.
+    red, green, blue = delta.crop(box).split()
+    changed = ImageChops.lighter(red, ImageChops.lighter(green, blue)).histogram()
+    return sum(changed[1:]) >= .85 * sum(changed)
 
 
 def _patch(pixels, point):

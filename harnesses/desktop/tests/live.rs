@@ -355,7 +355,7 @@ fn its_input_arrives_and_passes_for_no_person_s(harness: &Harness, line: &Line) 
     eventually(|| line.text() == "typeda");
 }
 
-/// The caller goes in the middle of the line.
+/// The caller goes in the middle of the line, which goes on under the list that it opens.
 fn a_line_stops_with_its_caller(harness: &Harness, line: &Line) {
     let before = line.text();
     let shown = harness.run(&["screenshot"]);
@@ -369,6 +369,11 @@ fn a_line_stops_with_its_caller(harness: &Harness, line: &Line) {
     caller.0.kill().unwrap();
     let seen = line.text().len();
     caller.0.wait().unwrap();
+    // The list is above the window, which still has the keyboard.
+    eventually(|| harness.run(&["look"])["facts"]["title"] == "Line");
+    let state = harness.run(&["state"]);
+    let rows = state["view"].as_str().unwrap().lines();
+    assert!(rows.filter(|row| row.contains(" line \"")).count() > 1);
     harness.act(&["insert", "--submit", "end"]);
     eventually(|| line.text().ends_with('\n'));
     let text = line.text();

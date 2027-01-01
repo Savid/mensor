@@ -29,6 +29,19 @@ func boundedCapture<T>(until deadline: ContinuousClock.Instant,
     throw CancellationError()
 }
 
+// What may blink without being a change, in screen points, and how far a colour may be off without
+// being a difference. Keys go to what has the focus, where the caret is, of any width. A click can go
+// to anything, so beside one only a narrow caret may blink, not as low as what makes another digit or sign
+// of one, and all else has to be the same.
+struct Caret {
+    static let typing = Caret(size: CGSize(width: 16, height: 32), least: 0, faint: 32)
+    static let pointing = Caret(size: CGSize(width: 5, height: 32), least: 12, faint: 0)
+    let size: CGSize
+    /// The height that it has at least.
+    let least: CGFloat
+    let faint: Int
+}
+
 struct Frame {
     let token: String
     let front: Window?
@@ -48,16 +61,21 @@ struct Frame {
                        y: native.minY + (CGFloat(y) + 0.5) * native.height / CGFloat(image.height))
     }
 
-    // Pointer input needs the 16 points around its target as they were. Keys need the
-    // focused element as it was, but for a caret. The rest of the screen may move.
+    // Pointer input needs the 16 points around its target as they were, and keys the focused
+    // element, both but for a caret. The rest of the screen may move.
     func matches(_ newer: Frame, at point: CGPoint) -> Bool {
-        let around = CGRect(x: point.x, y: point.y, width: 0, height: 0).insetBy(dx: -16, dy: -16)
-        return sameWindow(as: newer) && newer.pixelsChanged(from: self, within: around) == false
+        func around(_ margin: CGFloat) -> CGRect {
+            CGRect(x: point.x, y: point.y, width: 0, height: 0).insetBy(dx: -margin, dy: -margin)
+        }
+        // The edge of something wide, just within reach, is as narrow as a caret there, but not
+        // with more around it.
+        return sameWindow(as: newer) && (newer.pixelsChanged(from: self, within: around(16)) == false ||
+            newer.pixelsChanged(from: self, within: around(24), caret: .pointing) == false)
     }
 
     func matches(_ newer: Frame, typingIn element: CGRect?) -> Bool {
         guard sameWindow(as: newer), let area = element ?? front?.rect else { return false }
-        return newer.pixelsChanged(from: self, within: area, caret: true) == false
+        return newer.pixelsChanged(from: self, within: area, caret: .typing) == false
     }
 
     private func sameWindow(as newer: Frame) -> Bool {
@@ -66,10 +84,10 @@ struct Frame {
     }
 
     // Compare visible bytes only, inside an area in screen points. A caret is a change that
-    // fits in 16 by 32 points and fills its bounds, as another letter or a moved marker does
-    // not. Where one is allowed, a difference too faint to read is no change: a caret has soft
-    // edges, and an app redraws a line it has just taken.
-    func pixelsChanged(from old: Frame, within area: CGRect? = nil, caret: Bool = false) -> Bool? {
+    // fits its size and fills its bounds, as another letter or a moved marker does not. For
+    // keys, a difference too faint to read is no change: a caret has soft edges, and an app
+    // redraws a line it has just taken.
+    func pixelsChanged(from old: Frame, within area: CGRect? = nil, caret: Caret? = nil) -> Bool? {
         let w = image.width, h = image.height
         let oldStride = old.image.bytesPerRow, stride = image.bytesPerRow
         guard w == old.image.width, h == old.image.height,
@@ -88,16 +106,17 @@ struct Frame {
         for row in rows {
             let before = lhs + row * oldStride, after = rhs + row * stride
             if memcmp(before + cols.lowerBound * 4, after + cols.lowerBound * 4, cols.count * 4) == 0 { continue }
-            guard caret else { return true }
+            guard let caret else { return true }
             for col in cols where (0..<4).contains(where: {
-                abs(Int(before[col * 4 + $0]) - Int(after[col * 4 + $0])) > 32
+                abs(Int(before[col * 4 + $0]) - Int(after[col * 4 + $0])) > caret.faint
             }) {
                 changed += 1
                 bounds = bounds.union(CGRect(x: col, y: row, width: 1, height: 1))
             }
-            if bounds.width > 16 * sx || bounds.height > 32 * sy { return true }
+            if bounds.width > caret.size.width * sx || bounds.height > caret.size.height * sy { return true }
         }
-        return changed > 0 && CGFloat(changed) < 0.85 * bounds.width * bounds.height
+        guard let caret, changed > 0 else { return false }
+        return bounds.height < caret.least * sy || CGFloat(changed) < 0.85 * bounds.width * bounds.height
     }
 }
 
