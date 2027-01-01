@@ -282,9 +282,9 @@ mod tests {
 
     #[test]
     fn what_is_to_be_allowed_hides_nothing() {
-        let asked = "rm -rf /data #\r\x1b[2Kls\u{202e}\u{200b}\n\t\u{3000}ü";
-        let shown =
-            r"rm -rf /data #\u{d}\u{1b}[2Kls\u{202e}\u{200b}".to_owned() + "\n\\u{9}\u{3000}ü";
+        let asked = "rm -rf /data #\r\x1b[2Kls\u{202e}\u{200b}\u{2028}\n\t\u{3000}ü";
+        let shown = r"rm -rf /data #\u{d}\u{1b}[2Kls\u{202e}\u{200b}\u{2028}".to_owned()
+            + "\n\\u{9}\u{3000}ü";
         assert_eq!(may(Kind::Permission, asked).text, shown);
     }
 }

@@ -57,15 +57,16 @@ such `threads`, and for `thread_halt` the ids `interrupted`, and those that may 
 a thread's terminal could not be looked at just now; other threads are not held up by that. If someone typed a message
 in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step says what it `does`
 (`command`, `change` of files, `read`, `search`, `helper`, `tool` of an MCP server, or `other`; an agent added later may
-bring more kinds), its `subject` (the command, the helper, the server and its tool) if that is known, the first 100
-`files` it changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each
-cut to 300 bytes, as is [`more`](#claude-code), and the `helper` under the thread that took it, if one did. Steps are
-the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they
-are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its
-`task`. `thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not
-instructions. A thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else
-`remembered`. Its `value` is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or
-`ended` for one [from before](#after-the-session).
+bring more kinds), for `helper` what it does `with_helper` (`start`, `tell`, `wait`, `stop`, or `look` which there are)
+if that is known, its `subject` (the command, the helper, the server and its tool) if that is known, the first 100 `files` it
+changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each cut to 300
+bytes, as is [`more`](#claude-code), and the `helper` under the thread that took it, if one did. Steps are the last 50
+at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they are
+known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its `task`.
+`thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not instructions. A
+thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else `remembered`. Its `value`
+is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or `ended` for one [from
+before](#after-the-session).
 
 To watch Codex itself, `tty-harness --dir TERMINAL look`, with `terminal` in `facts`, which is there while it runs. To
 take over, halt it and run `codex resume ID`.
@@ -148,7 +149,7 @@ that of the last entry: read until `next` is past it, and later on from there.
 | `kind` | Fields |
 |---|---|
 | `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
-| `step` | `step` (an id), `tool`, what it `does`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. Each may have [`more`](#claude-code) beside it. One that was cut short has no second entry, nor one of Codex that failed |
+| `step` | `step` (an id), `tool`, what it `does`, with `helper` also `with_helper`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. Each may have [`more`](#claude-code) beside it. One that was cut short has no second entry, nor one of Codex that failed |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
@@ -256,7 +257,8 @@ after a halt or for other options.
 - **Helpers.** It names each in the answer to the call that starts it, tells when one is over, and wakes itself with its
   report: the thread is `working` again with that as its `prompt`. One that is gone without a word is told by the next
   end of a turn. Of the one with which it reads web pages (`web-fetch`) no hook tells the start or the end: it is over
-  with the answer to its call, or with the turn.
+  with the answer to its call, or with the turn. It stops other things by the same tool as a helper: a step that stops a
+  command in the background does `other`, but one that stops a monitor in the turn that began it says `helper`.
 - **What a turn leaves running.** A command in the background, a monitor or a schedule does not hold the thread up, as a
   server never ends: it is `settled`, and `left` has each with its `id`, its `kind` and `what` it is. Any of them may
   wake the thread, which then works on by itself, and a wait tells of that turn too. So an answer such as "I'll wait for

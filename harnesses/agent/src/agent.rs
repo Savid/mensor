@@ -224,14 +224,14 @@ pub(crate) fn visible(text: &str) -> &str {
     text.trim_start_matches(|c: char| c.is_whitespace() || unseen(c))
 }
 
-/// Whether `c` is none that stands where it is written: a control character, or one that Unicode has ignored where text is
-/// shown (`Default_Ignorable_Code_Point`), some of which turn the order of the others.
+/// Whether `c` is none that stands where it is written: a control character, one that ends a line, or one that Unicode has
+/// ignored where text is shown (`Default_Ignorable_Code_Point`), some of which turn the order of the others.
 pub(crate) fn unseen(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
                 | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e0fff}'
@@ -308,14 +308,17 @@ pub(crate) struct Call {
 
 /// What kind of thing a tool call does, whatever the agent calls it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(tag = "does", rename_all = "lowercase")]
 pub(crate) enum Does {
     /// It runs a command.
     Command,
     /// It changes files.
     Change,
-    /// It starts a helper, or has to do with one.
-    Helper,
+    /// It starts a helper, or has to do with one, and how if that is known.
+    Helper {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        with_helper: Option<WithHelper>,
+    },
     /// It reads a file or a page.
     Read,
     /// It looks for something in files or on the web.
@@ -323,6 +326,19 @@ pub(crate) enum Does {
     /// It uses a tool of a server that the user added.
     Tool,
     Other,
+}
+
+/// What a tool call does with a helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WithHelper {
+    Start,
+    /// It says something to one that there is.
+    Tell,
+    Wait,
+    Stop,
+    /// It looks which there are.
+    Look,
 }
 
 /// What a tool call did to a helper.
