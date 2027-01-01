@@ -602,7 +602,8 @@ fn a_start_whose_caller_has_gone_leaves_nothing_at_work() {
         gone.kill().unwrap();
         gone.wait().unwrap();
         assert_eq!(view(&s.ask("threads", json!({}))), "no threads", "{ms}");
-        assert!(!s.folder().join("beat").exists());
+        // It may have had the prompt by then, and was ended.
+        assert!(!s.folder().join("beat").exists() || !s.beats());
     }
 }
 
@@ -630,11 +631,12 @@ fn a_message_whose_caller_has_gone_is_not_typed() {
 fn a_session_s_path_with_no_room_for_its_terminals_is_refused_at_once() {
     let most = if cfg!(target_os = "linux") { 107 } else { 103 };
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    for (room, holds) in [("/sock", false), ("/tty/999999/sock", true)] {
-        let name = most - room.len() - dir.path().as_os_str().len() - 1;
+    let within = dir.path().canonicalize().unwrap();
+    for (room, holds) in [("/tty/99999/sock", false), ("/tty/999999/sock", true)] {
+        let name = most - room.len() - within.as_os_str().len() - 1;
         let out = Command::new(BIN)
             .arg("--dir")
-            .arg(dir.path().join("d".repeat(name)))
+            .arg(within.join("d".repeat(name)))
             .args(["--json", "threads"])
             .output()
             .unwrap();
@@ -682,7 +684,7 @@ fn a_session_leaves_no_terminal_s_folder() {
     let left = std::fs::read_dir(s.folder().join(".it's a session")).unwrap();
     let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
     assert!(
-        !(left.iter()).any(|name| name.to_str().unwrap().starts_with("t")),
+        !(left.iter()).any(|name| name.to_str().unwrap().starts_with('t')),
         "{left:?}"
     );
 }
