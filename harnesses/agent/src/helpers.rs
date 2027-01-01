@@ -189,18 +189,32 @@ impl Helpers {
     /// The helper at work that `by` names `target`, if that can be no other.
     fn named(&self, by: &str, target: &str, root: &str) -> Option<String> {
         let caller = self.list.iter().find(|helper| helper.id == by);
-        // One that was started as a thread, which has no kind, is at the root of names of its own.
         let caller = caller.filter(|helper| !helper.kind.is_empty());
         let path = caller.map_or(Some(root), |helper| helper.name.as_deref());
         let path = path.map(|path| format!("{path}/{target}"));
+        // Another session has names of its own, and may have the same.
+        let session = self.session(by);
         let is = |helper: &&Helper| {
             let name = helper.name.as_ref();
-            helper.id == target || name.is_some_and(|n| n == target || Some(n) == path.as_ref())
+            let so = name.is_some_and(|n| n == target || Some(n) == path.as_ref());
+            helper.id == target || so && session.is_some() && self.session(&helper.id) == session
         };
-        // One beside this thread may have the same name, whichever is at work.
+        // One that has ended may have had the same name.
         let mut all = self.list.iter().filter(is);
         let one = all.next().filter(|_| all.next().is_none())?;
         // One that names itself ends its turn by itself, which a hook tells.
         (one.works() && one.id != by).then(|| one.id.clone())
+    }
+
+    /// The thread in whose session `id` is: this one or one beside it, which has no kind. Nothing if that is not sure.
+    fn session<'a>(&'a self, mut id: &'a str) -> Option<&'a str> {
+        // No further than there are helpers, whatever the hooks said.
+        for _ in 0..=self.list.len() {
+            match self.list.iter().find(|helper| helper.id == id) {
+                Some(helper) if !helper.kind.is_empty() => id = helper.under.as_deref()?,
+                _ => return Some(id),
+            }
+        }
+        None
     }
 }

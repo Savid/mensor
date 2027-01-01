@@ -126,6 +126,19 @@ def agent(prompt):
         hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
         interrupt("interrupt_agent", "/root/one")
         return "done"
+    if word == "Strangers":
+        # Two of its own that cannot be told apart, and one of a thread beside it, which alone is known by its name.
+        for call in [spawn("/root/one"), spawn("/root/two")]:
+            done(call, json.dumps({"task_name": "/root/?"}))
+        started("/own/one")
+        started("/own/two")
+        other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
+        hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
+        call = spawn("/root/one", **other)
+        done(call, json.dumps({"task_name": "/root/one"}), **other)
+        started("/other/one")
+        interrupt("interrupt_agent", "/root/one")
+        return "done"
     if word == "Script":
         # Its model's script asks for one, which starts only after this turn.
         helper("/root/one")

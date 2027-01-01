@@ -413,6 +413,17 @@ fn an_interrupt_of_a_helper_at_rest_ends_no_other_of_that_name() {
     assert_eq!(states, ["idle", "idle", "working"]);
 }
 
+/// It is not known which of its own two the thread means. The one that has the name is of a thread beside it.
+#[test]
+fn an_interrupt_by_name_ends_no_helper_of_another_thread() {
+    let s = Session::new();
+    s.start("Strangers");
+    s.until_helpers_work();
+    let helpers = s.helpers();
+    assert_eq!(helpers[3]["name"], "/root/one", "{helpers:#?}");
+    assert!(helpers.iter().all(|h| h["state"] == "working"));
+}
+
 #[test]
 fn a_helper_that_a_script_starts_after_its_turn_is_not_taken_for_another_s() {
     let s = Session::new();
