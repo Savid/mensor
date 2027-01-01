@@ -34,8 +34,11 @@ enum Own {
 
 // A click or key must not answer what macOS asks a person, nor change what macOS allows. SystemPanel
 // knows the usual prompts and stops everything. This also covers those it does not know, by whose
-// window the input would go to.
-enum Protected {
+// window the input would go to. With `system_windows` in the policy only the login and lock window
+// stops anything.
+struct Protected {
+    let open: Bool
+
     // Parts of the system that ask nothing: the bar, the Dock, the switchers and the panels of apps.
     // Not NotificationCenter, whose banners have Allow and Accept buttons.
     static let harmless: Set = [
@@ -57,18 +60,19 @@ enum Protected {
         return nil
     }
 
-    static func check(_ pid: pid_t) throws {
+    func check(_ pid: pid_t) throws {
+        if open { return }
         var path = [UInt8](repeating: 0, count: 4096)
         let length = max(0, Int(proc_pidpath(pid, &path, UInt32(path.count))))
         let program = String(decoding: path.prefix(length), as: UTF8.self)
         let app = NSRunningApplication(processIdentifier: pid)
-        if let why = why(app: app?.bundleIdentifier, program: program, regular: app?.activationPolicy == .regular) {
+        if let why = Self.why(app: app?.bundleIdentifier, program: program, regular: app?.activationPolicy == .regular) {
             throw Refusal(why + " No input sent.")
         }
     }
 
     /// A control can be of another process than the window it is in.
-    static func check(_ node: AXUIElement) throws {
+    func check(_ node: AXUIElement) throws {
         var pid: pid_t = 0
         guard AXUIElementGetPid(node, &pid) == .success else {
             throw Refusal("Cannot tell whose control this is. No input sent.")
@@ -78,7 +82,7 @@ enum Protected {
 
     /// Checks the window that takes a click at `point`. AppKit passes over those that let it through, as an overlay or
     /// the Dock's window over the whole screen does, so none of them hides what is below.
-    @MainActor static func check(at point: CGPoint) throws {
+    @MainActor func check(at point: CGPoint) throws {
         let screen = CGDisplayBounds(CGMainDisplayID())
         guard NSScreen.screens.first?.frame.size == screen.size else {
             throw Refusal("The display has changed. Use release, then look again. No input sent.")

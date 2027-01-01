@@ -46,8 +46,8 @@ too. A rebuilt `desktop-harness` alone changes nothing.
 
 macOS 15 and later also ask at the first picture, and again about monthly,
 whether it may bypass the private window picker: until someone answers,
-everything is a `guard`. A managed Mac can set
-[`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentation/macos-release-notes/macos-15_1-release-notes).
+everything is a `guard`, unless the policy has `system_windows`. A managed Mac
+can set [`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentation/macos-release-notes/macos-15_1-release-notes).
 
 ## Who can use the access
 
@@ -69,15 +69,32 @@ can start a terminal and run commands.
 
 - **System prompts.** A macOS consent or authentication window, on any layer,
   stops every action with `guard` and `human_action_required`, and drops earlier
-  frames and IDs. Only a person should answer it. It is recognised by the owner
-  of its window. Input is also refused where it would go to a window of a part
-  of macOS that is not known to ask nothing, so a new kind of prompt is not
-  answered. That goes for notifications and for widgets of Notification Center
+  frames and IDs. Only a person should answer it, unless the policy has
+  `system_windows`, below. It is recognised by the owner of its window. Input is
+  also refused where it would go to a window of a part of macOS that is not known
+  to ask nothing, so a new kind of prompt is not answered. That goes for notifications and for widgets of Notification Center
   too. A prompt an application draws itself is not recognised.
 - **System Settings** can be opened and read, but takes no input, on any page:
   it could switch permissions on. A click counts for the window that macOS would
   give it to: an overlay that lets clicks through hides nothing, and another
   window over System Settings works as usual.
+- **With `system_windows`** in the policy neither of these two points holds, but
+  for the login and lock window, which also asks about logging out and
+  restarting. **Whoever steers the harness can then give any program on this Mac,
+  itself too, access to files, the camera or the screen, and so can a page or a
+  file that talks it into that.** Clicks and keys go to:
+  - permission windows, and the question whether to open a downloaded program
+  - System Settings, on every page
+  - password windows: nothing is typed into a password field, but their buttons
+    work, such as *Cancel*
+  - notifications, and every other part of macOS, known here or not.
+
+  The program that asks is in `system_panel`, if it is one of those known here,
+  and `human_action_required` says that a password or a finger may be wanted. In
+  System Settings it says so only once a password field has the focus, so not
+  when a finger alone is asked for. System Settings is not in `system_panel`, and
+  neither are notifications: they are not in `state` or `look` either, and only a
+  click in a screenshot reaches them.
 - **Windows.** `state` lists windows apart from `running_apps`, which may have
   none, and adds `frontmost_app`, `menu_bar`, `focused_role` and a `dialog` or
   sheet. Titles can be missing without Screen Recording. `close` presses the

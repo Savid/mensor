@@ -285,6 +285,9 @@ that activate opened is still open: answer it first.";
         {
             return Reply::refused("AT-SPI allow restrictions are unavailable on macOS");
         }
+        if self.policy["backend"] != "macos" && self.policy["system_windows"] == true {
+            return Reply::refused("system_windows is for the macos backend only");
+        }
         let (lease, fresh) = match screen.acquire() {
             Ok(Some(lease)) => lease,
             Ok(None) if command == "status" => {

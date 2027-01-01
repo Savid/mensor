@@ -7,12 +7,17 @@ use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 /// The program and its helper in a folder of their own, so that macOS has not met them before.
-struct Harness(tempfile::TempDir);
+struct Harness {
+    dir: Rc<tempfile::TempDir>,
+    /// Whether its policy has `system_windows`.
+    system: bool,
+}
 
 impl Harness {
     fn new() -> Self {
@@ -25,25 +30,59 @@ impl Harness {
         assert!(copied.unwrap().success());
         let program = env!("CARGO_BIN_EXE_desktop-harness");
         fs::copy(program, dir.path().join("desktop-harness")).unwrap();
-        Self(dir)
+        Self {
+            dir: Rc::new(dir),
+            system: false,
+        }
+    }
+
+    /// Another session of it, which gets the screen.
+    fn with_system_windows(&self) -> Self {
+        self.run(&["release"]);
+        Self {
+            dir: self.dir.clone(),
+            system: true,
+        }
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks"]});
-        let mut command = Command::new(self.0.path().join("desktop-harness"));
+        let policy = json!({"backend":"macos","system_windows":self.system,"launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks","org.example.wants","org.example.needs"]});
+        let mut command = Command::new(self.dir.path().join("desktop-harness"));
         command
             .args(["--json", "--policy", &policy.to_string(), "--dir"])
-            .arg(self.0.path().join("s"))
+            .arg(self.dir.path().join(if self.system { "o" } else { "s" }))
             .args(args);
         command
     }
 
     fn run(&self, args: &[&str]) -> Value {
         let out = self.command(args).output().unwrap();
-        let mut reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let reply = serde_json::from_slice(&out.stdout);
+        let mut reply: Value = reply.unwrap_or_else(|_| panic!("{args:?}: {out:?}"));
         reply.as_object_mut().unwrap().remove("media");
         eprintln!("{args:?}: {reply}");
         reply
+    }
+
+    /// The first row with `text` in what `command` shows, once there is one.
+    fn row(&self, command: &str, text: &str) -> String {
+        let began = Instant::now();
+        loop {
+            let shown = self.run(&[command]);
+            let mut rows = shown["view"].as_str().unwrap().lines();
+            if let Some(row) = rows.find(|row| row.contains(text)) {
+                return row.to_owned();
+            }
+            assert!(began.elapsed() < Duration::from_secs(30), "no {text}");
+        }
+    }
+
+    /// Presses the control whose row has `text`, once it stays as it was seen.
+    fn press(&self, text: &str) {
+        eventually(|| {
+            let row = self.row("look", text);
+            self.run(&["activate", id_of(&row)])["facts"]["sent"] == "activate"
+        });
     }
 
     /// Runs `command` on the newest picture until it is done: something on the screen may still move.
@@ -226,7 +265,7 @@ fn site() -> String {
 fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_its_caller() {
     let harness = Harness::new();
     it_asks_for_access(&harness);
-    let line = Line::new(harness.0.path());
+    let line = Line::new(harness.dir.path());
     // One that fails does not hide what the next ones find.
     let mut failed = Vec::new();
     let mut step = |name: &'static str, run: &dyn Fn()| {
@@ -248,6 +287,12 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     step("a launch waits for the front or says who has it", &|| {
         a_launch_waits_for_the_front_or_says_who_has_it(&harness);
     });
+    step(
+        "with system_windows it works what macOS asks and its settings",
+        &|| {
+            with_system_windows_it_works_what_macos_asks_and_its_settings(&harness);
+        },
+    );
     drop(line);
     step("a link in Safari works", &|| {
         a_link_in_safari_works(&harness);
@@ -281,7 +326,7 @@ fn it_asks_for_access(harness: &Harness) {
     eventually(asks);
     allow("ScreenCapture");
     let helper = "desktop-harness.app/Contents/MacOS/desktop-macos";
-    allow_going_without_the_picker(&harness.0.path().join(helper));
+    allow_going_without_the_picker(&harness.dir.path().join(helper));
     eventually(|| {
         dismiss();
         harness.run(&["state"])["stopped"]["reason"] == "done"
@@ -362,19 +407,7 @@ fn system_settings_takes_no_input(harness: &Harness) {
 /// macOS leaves an application behind that someone typed elsewhere during the start of. Another cannot come to the front.
 fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
     for id in ["slow", "behind", "asks"] {
-        let app = PathBuf::from(format!("/Applications/{id}.app/Contents"));
-        fs::create_dir_all(app.join("MacOS")).unwrap();
-        let info = format!(
-            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.{id}</string>\
-             <key>CFBundleExecutable</key><string>slow</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
-        );
-        fs::write(app.join("Info.plist"), info).unwrap();
-        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/slow.swift");
-        let built = Command::new("xcrun")
-            .args(["swiftc", "-swift-version", "5", source, "-o"])
-            .arg(app.join("MacOS/slow"))
-            .status();
-        assert!(built.unwrap().success());
+        install(id);
     }
     let slow = launch_while(harness, "slow", type_spaces);
     assert_eq!(slow["code"], 0, "{}", slow["stopped"]);
@@ -397,6 +430,82 @@ fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
     assert_eq!(asking["facts"]["sent"], "launch");
     assert_eq!(front.trim(), "org.example.slow");
     dismiss();
+}
+
+/// Makes an application of `slow.swift`.
+fn install(id: &str) {
+    let app = PathBuf::from(format!("/Applications/{id}.app/Contents"));
+    fs::create_dir_all(app.join("MacOS")).unwrap();
+    let info = format!(
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.{id}</string>\
+         <key>CFBundleExecutable</key><string>slow</string><key>CFBundlePackageType</key><string>APPL</string>\
+         <key>NSAppleEventsUsageDescription</key><string>To test.</string></dict></plist>"
+    );
+    fs::write(app.join("Info.plist"), info).unwrap();
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/slow.swift");
+    let built = Command::new("xcrun")
+        .args(["swiftc", "-swift-version", "5", source, "-o"])
+        .arg(app.join("MacOS/slow"))
+        .status();
+    assert!(built.unwrap().success());
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(app.parent().unwrap())
+        .status();
+    assert!(signed.unwrap().success());
+}
+
+/// One application is allowed to control Finder by a press of the button, the other by a click where it is.
+fn with_system_windows_it_works_what_macos_asks_and_its_settings(harness: &Harness) {
+    let harness = harness.with_system_windows();
+    for (id, allowed) in [("wants", "Wants: allowed"), ("needs", "Needs: allowed")] {
+        install(id);
+        harness.run(&["launch", &format!("org.example.{id}")]);
+        let asker = "com.apple.UserNotificationCenter";
+        eventually(|| harness.run(&["state"])["facts"]["system_panel"] == asker);
+        // By then the window has come up whole.
+        harness.row("look", "\"Allow\" activate");
+        let asks = harness.run(&["state"]);
+        assert_eq!(asks["facts"]["human_action_required"], Value::Null);
+        if id == "wants" {
+            harness.press("\"Allow\" activate");
+        } else {
+            // `at [382,119] size [260,282]`, and the button is on the right at the bottom.
+            let window = harness.row("state", &format!("{asker} \""));
+            let place = window.rsplit_once(" at ").unwrap().1;
+            let numbers = place.split(|c: char| !c.is_ascii_digit());
+            let [x, y, width, height] = numbers
+                .filter_map(|number| number.parse::<i64>().ok())
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("{window}")
+            };
+            let (x, y) = (x + width * 73 / 100, y + height * 89 / 100);
+            harness.act(&["click", "--x", &x.to_string(), "--y", &y.to_string()]);
+        }
+        harness.row("state", allowed);
+    }
+    let settings = "com.apple.systempreferences";
+    harness.run(&["launch", settings]);
+    eventually(|| harness.run(&["state"])["facts"]["frontmost_app"] == settings);
+    harness.act(&["key", "Tab"]);
+    harness.act(&["click", "--x", "512", "--y", "400"]);
+
+    // A switch there takes a press. The password it then wants is for a person.
+    let page = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    let opened = Command::new("/usr/bin/open").arg(page).status();
+    assert!(opened.unwrap().success());
+    harness.press("AXCheckBox \"\" activate");
+    eventually(|| harness.run(&["state"])["facts"]["human_action_required"] == true);
+    let shown = harness.run(&["screenshot"]);
+    let frame = shown["facts"]["frame"].as_str().unwrap();
+    let typed = harness.run(&["insert", "--frame", frame, "guess"]);
+    assert_eq!(typed["facts"]["input_sent"], false);
+}
+
+/// The ID that a row of a view begins with.
+fn id_of(row: &str) -> &str {
+    row.split(' ').next().unwrap()
 }
 
 /// Does something as soon as an application has begun to start.

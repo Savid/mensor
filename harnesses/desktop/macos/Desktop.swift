@@ -50,6 +50,9 @@ final class Desktop {
     var lastFront: Window?
     var readOnly: Bool { policy["read_only"] as? Bool == true }
     var images: Bool { policy["no_images"] as? Bool != true }
+    /// Whether macOS's own questions and settings may be worked, as any other window.
+    var system: Bool { policy["system_windows"] as? Bool == true }
+    var protected: Protected { Protected(open: system) }
 
     /// Asks a person no question in `asked`.
     init(_ policy: Object, asked: [String] = []) {
@@ -273,7 +276,8 @@ final class Desktop {
         // It has started by now. macOS leaves it behind for good if a key was pressed elsewhere meanwhile.
         await wait(.milliseconds(500), for: isInFront)
         // Not over a question of macOS's or a lock, which would lose what a person types to it.
-        if !isInFront(), .now < requestDeadline, !gone(), (try? windows()) != nil, opened.activate(options: []) {
+        if !isInFront(), .now < requestDeadline, !gone(), let latest = try? surface(), latest.panel == nil,
+           opened.activate(options: []) {
             await wait(.seconds(3), for: isInFront)
         }
         // Its first window can come later still.
@@ -362,12 +366,17 @@ final class Desktop {
         }
         do {
             let initial = inspect || action ? try surface() : nil
-            if let panel = initial?.panel { return await guarded(panel) }
+            if let panel = initial?.guarding { return await guarded(panel) }
             let prior = action && !inspect ? initial.map(view) : nil
             let oldFrame = prior == nil ? nil : frame
             var answer = try await perform(cmd, args)
             if initial != nil, let latest = try? surface() {
-                if let panel = latest.panel { return await guarded(panel, after: answer) }
+                if let panel = latest.guarding { return await guarded(panel, after: answer) }
+                if system, var facts = answer["facts"] as? Object {
+                    facts["system_panel"] = latest.panel?.owner
+                    if latest.panel?.personal == true || settingsWantPassword { facts["human_action_required"] = true }
+                    answer["facts"] = facts
+                }
                 if let prior, var facts = answer["facts"] as? Object, facts["sent"] != nil {
                     facts["workspace_changes"] = view(latest).changes(from: prior)
                     if let oldFrame, let frame, oldFrame.token == args["frame"] as? String,
@@ -389,6 +398,12 @@ final class Desktop {
             if fresh { stopObserving() }
             throw error
         }
+    }
+
+    /// System Settings asks for one in a sheet of its own, which no other program's window tells of.
+    private var settingsWantPassword: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
+            && focusedElement().flatMap(subroleOf) == kAXSecureTextFieldSubrole
     }
 
     // From macOS 27.3 on, Accessibility is for assistive programs, and others are listed under the first name.
