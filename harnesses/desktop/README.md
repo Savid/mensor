@@ -219,6 +219,7 @@ windows to close, one by one, and stops at the first that does not.
 | `no_images` | No screenshots, so no pointer or keyboard, and no text from terminals or pages. Accessible controls still work. |
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
+| `system_windows` | macOS only. Also works macOS's permission windows, notifications and System Settings. [What that opens](macos/README.md#what-differs-from-linux). |
 | `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
 | `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`, or on a Mac `desktop.lock` in the user's temporary folder. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |

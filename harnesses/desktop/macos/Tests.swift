@@ -157,6 +157,14 @@ struct Tests {
                 precondition(panel.owner == owner && blocked.windows.count == 1)
             }
         }
+        // With `system_windows` they stop nothing and are windows too. One for a person alone is told of first.
+        let opened = Desktop.decodeSurface([overlay, other, front], open: true) {
+            [2: "SecurityAgent", 3: "com.apple.UserNotificationCenter"][$0] ?? "fixture"
+        }
+        let shown = try opened.checked()
+        precondition(shown.count == 3 && opened.panel?.owner == "SecurityAgent" && opened.panel?.personal == true)
+        precondition(!SystemPanel(owner: "com.apple.UserNotificationCenter").personal)
+        precondition(Desktop(["system_windows": true]).protected.open && !Desktop([:]).protected.open)
         func refused(_ app: String?, _ program: String, regular: Bool) -> Bool {
             Protected.why(app: app, program: program, regular: regular) != nil
         }

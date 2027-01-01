@@ -17,6 +17,12 @@ struct SystemPanel: Error {
         default: return false
         }
     }
+
+    /// Whether it may want a password or a finger, which only a person has.
+    var personal: Bool {
+        let name = owner.lowercased()
+        return ["loginwindow", "securityagent", "authorizationhost", "localauthentication"].contains { name.contains($0) }
+    }
 }
 
 // WindowServer bounds are a conservative indication of what can cover a
@@ -46,10 +52,12 @@ struct Surface {
     var stack = PointerStack()
     var windows: [Window] = []
     var panel: SystemPanel?
+    /// Whether that stops nothing, and its window is one like any other.
+    var open = false
     var menus: [CGRect] = []
 
     func checked() throws -> [Window] {
-        if let panel { throw panel }
+        if let panel, !open { throw panel }
         return windows
     }
 }
@@ -86,29 +94,29 @@ extension Desktop {
                                                      kCGNullWindowID) as? [Object] else {
             throw Refusal("No WindowServer session available")
         }
-        return Self.decodeSurface(rows) { pid in
+        return Self.decodeSurface(rows, open: system) { pid in
             guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
             return app.bundleIdentifier ?? app.localizedName ?? ""
         }
     }
 
-    static func decodeSurface(_ rows: [Object], identify: (pid_t) -> String?) -> Surface {
-        var result = Surface()
+    static func decodeSurface(_ rows: [Object], open: Bool = false, identify: (pid_t) -> String?) -> Surface {
+        var result = Surface(open: open)
         for row in rows {
             guard let pid = row[kCGWindowOwnerPID as String] as? pid_t else { continue }
             let name = row[kCGWindowOwnerName as String] as? String ?? ""
             let app = identify(pid)
             let owner = app ?? name
-            if SystemPanel.protected(owner) || SystemPanel.protected(name) {
-                result.panel = SystemPanel(owner: owner)
-            }
+            let asks = SystemPanel.protected(owner) || SystemPanel.protected(name)
+            if asks, result.panel?.personal != true { result.panel = SystemPanel(owner: owner) }
             guard let layer = row[kCGWindowLayer as String] as? Int,
                   let number = row[kCGWindowNumber as String] as? UInt32,
                   let bounds = row[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty else { continue }
             result.stack.append(.init(pid: pid, number: number, level: layer, bounds: rect))
             if layer == CGWindowLevelForKey(.popUpMenuWindow) { result.menus.append(rect) }
-            guard layer == 0, let app else { continue }
+            // These are above the others, and in front while they ask.
+            guard layer == 0 || open && asks, let app else { continue }
             let title = row[kCGWindowName as String] as? String ?? ""
             result.windows.append(Window(pid: pid, number: number, app: app,
                                          title: String(title.prefix(256)), rect: rect))
