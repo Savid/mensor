@@ -47,6 +47,10 @@ pub(super) fn policy() -> Spec {
         "system_windows",
         "macOS only. Clicks and keys also go to what macOS leaves to a person by default: permission windows, System Settings, password windows (but nothing is typed into a password field), whether to open a downloaded program, notifications. Whoever steers this, or a page that talks it into that, can then give any program access to files, the camera or the screen. Only the login and lock window stays shut.",
     ))
+    .field(Field::flag(
+        "file_urls",
+        "navigate also opens files of this computer, in a browser. Whoever steers this can then read any file that the browser may, and so can a page that talks it into that.",
+    ))
     .field(Field::texts(
         "allow",
         "Linux only. Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
@@ -229,7 +233,7 @@ fn navigate() -> Spec {
         "navigate",
         "Open a URL in the requested browser. This launches it if needed. Each call submits one navigation request.",
     )
-    .field(Field::line("url", "Web URL or domain (defaults to HTTPS).", 1, 4096).required())
+    .field(Field::line("url", "Web URL or domain (defaults to HTTPS), or file:///… if the policy has file_urls.", 1, 4096).required())
     .field(Field::line(
         "app",
         "Browser web handler ID from apps, e.g. firefox.desktop, or 'default' for the system handler.",

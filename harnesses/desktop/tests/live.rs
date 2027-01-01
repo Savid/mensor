@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 /// The program and its helper in a folder of their own, so that macOS has not met them before.
 struct Harness {
     dir: Rc<tempfile::TempDir>,
-    /// Whether its policy has `system_windows`.
-    system: bool,
+    /// What its policy has besides.
+    option: Option<&'static str>,
 }
 
 impl Harness {
@@ -32,25 +32,32 @@ impl Harness {
         fs::copy(program, dir.path().join("desktop-harness")).unwrap();
         Self {
             dir: Rc::new(dir),
-            system: false,
+            option: None,
         }
     }
 
     /// Another session of it, which gets the screen.
-    fn with_system_windows(&self) -> Self {
+    fn with(&self, option: &'static str) -> Self {
         self.run(&["release"]);
         Self {
             dir: self.dir.clone(),
-            system: true,
+            option: Some(option),
         }
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let policy = json!({"backend":"macos","system_windows":self.system,"launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks","org.example.wants","org.example.needs"]});
+        let mut policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks","org.example.wants","org.example.needs"]});
+        if let Some(option) = self.option {
+            policy[option] = json!(true);
+        }
         let mut command = Command::new(self.dir.path().join("desktop-harness"));
         command
             .args(["--json", "--policy", &policy.to_string(), "--dir"])
-            .arg(self.dir.path().join(if self.system { "o" } else { "s" }))
+            .arg(
+                self.dir
+                    .path()
+                    .join(self.option.map_or("d", |option| &option[..1])),
+            )
             .args(args);
         command
     }
@@ -295,7 +302,10 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     );
     drop(line);
     step("a link in Safari works", &|| {
-        a_link_in_safari_works(&harness);
+        a_link_in_safari_works(&harness, &site());
+    });
+    step("with file_urls so does one in a file", &|| {
+        with_file_urls_a_file_opens_in_a_browser_only(&harness);
     });
     assert!(failed.is_empty(), "failed steps: {failed:?}");
 }
@@ -459,7 +469,7 @@ fn install(id: &str) {
 
 /// One application is allowed to control Finder by a press of the button, the other by a click where it is.
 fn with_system_windows_it_works_what_macos_asks_and_its_settings(harness: &Harness) {
-    let harness = harness.with_system_windows();
+    let harness = harness.with("system_windows");
     for (id, allowed) in [("wants", "Wants: allowed"), ("needs", "Needs: allowed")] {
         install(id);
         harness.run(&["launch", &format!("org.example.{id}")]);
@@ -533,6 +543,27 @@ fn launch_while(harness: &Harness, app: &str, act: impl FnOnce()) -> Value {
     reply
 }
 
+fn with_file_urls_a_file_opens_in_a_browser_only(harness: &Harness) {
+    let folder = harness.dir.path().join("a page");
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join("next.html"),
+        "<title>Next</title><h1>Arrived</h1>",
+    )
+    .unwrap();
+    let first = "<title>First</title><h1>First</h1><a href='next.html'>Onwards</a>";
+    fs::write(folder.join("first.html"), first).unwrap();
+    let url = format!("file://{}/first.html", folder.display()).replace(' ', "%20");
+    let refused = harness.run(&["navigate", "--app", "com.apple.Safari", &url]);
+    assert_eq!(refused["stopped"]["reason"], "refused");
+    let harness = harness.with("file_urls");
+    let settings = "com.apple.systempreferences";
+    let refused = harness.run(&["navigate", "--app", settings, &url]);
+    let why = refused["stopped"]["detail"].as_str().unwrap();
+    assert!(why.contains("No permitted browser"), "{why}");
+    a_link_in_safari_works(&harness, &url);
+}
+
 /// Spaces, as a keyboard types them.
 fn type_spaces() {
     ask_macos(
@@ -543,8 +574,8 @@ fn type_spaces() {
 }
 
 /// A page's controls can be of another process than the browser, whose window they are in.
-fn a_link_in_safari_works(harness: &Harness) {
-    harness.run(&["navigate", "--app", "com.apple.Safari", &site()]);
+fn a_link_in_safari_works(harness: &Harness, site: &str) {
+    harness.run(&["navigate", "--app", "com.apple.Safari", site]);
     let began = Instant::now();
     // Until the page has settled, its link can be refused for that.
     loop {

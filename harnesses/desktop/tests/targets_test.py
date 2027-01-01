@@ -749,6 +749,21 @@ class Navigation(unittest.TestCase):
         long = "https://example.org/" + "x" * 2048
         self.assertFalse(same(long, long[:2048]))
 
+    def test_a_file_goes_to_a_browser_where_the_policy_has_it(self):
+        page = "file:///home/me/a%20page.html"
+        entries, navigate = {"test.desktop": self.entry}, TARGETS["navigate"]
+        navigate(entries, dict(url=page, app="default"), self.default, files=True)
+        self.default.assert_called_once_with("https")
+        self.entry.launch_uris.assert_called_once_with([page], None)
+        for url in ["file://server/share", "file://me@/etc/hosts", "file:///a b", "file://", "file:etc", "/etc/hosts"]:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                navigate(entries, dict(url=url, app="default"), self.default, files=True)
+        self.entry.get_supported_types.return_value = ["text/html", "application/x-shellscript"]
+        with self.assertRaises(ValueError):
+            navigate(entries, dict(url=page, app="test.desktop"), self.default, files=True)
+        self.entry.launch_uris.assert_called_once()
+        self.assertTrue(TARGETS["same_url"](page, page))
+
     def test_refuse_non_web_uris_and_unregistered_apps(self):
         for url in ["file:///etc/hosts", "javascript:void(0)", "--flag", "example.org\n",
                     "https://user:pass@example.org/", "https://a:99999", "http://example.org"]:

@@ -1,5 +1,6 @@
 /target
 /build
+__pycache__/
 *.sqlite
 *.sqlite-lock
 *.sqlite-shm

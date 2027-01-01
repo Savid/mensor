@@ -220,11 +220,34 @@ windows to close, one by one, and stops at the first that does not.
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
 | `system_windows` | macOS only. Clicks and keys also go to what macOS otherwise leaves to a person, such as permission windows and System Settings. [What that opens](macos/README.md#what-differs-from-linux). |
+| `file_urls` | `navigate` also opens files of this computer. [What that gives up](#files-in-a-browser). |
 | `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
 | `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`, or on a Mac `desktop.lock` in the user's temporary folder. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |
 | `wait_limit_ms` | The longest a `wait` may take. Default 15 s. |
 | `image_size` | The longest edge of a screenshot. Default 1600. |
+
+### Files in a browser
+
+With `file_urls`, `navigate` takes `file:///` and a whole path. It gives that to
+an application that opens web pages, whatever usually opens such a file. It is
+for a caller that looks at pages made on the same computer, such as by a coding
+agent.
+
+Leaving it off is no barrier while images and keys are on: an address can be
+typed into the browser, and a file manager clicked. What it gives up beyond
+that: whoever steers the harness, and so a page that talks it into that, opens
+any file the browser may read, also where `no_images` leaves no keys to type an
+address with.
+
+A page from a file runs its scripts, can load scripts and pictures from beside
+it, and can send what it has over the network. Chromium keeps it from reading
+other files, as each file there is an [origin of its
+own](https://textslashplain.com/2019/10/09/navigating-to-file-urls/).
+Safari has a [setting](https://developer.apple.com/documentation/safari-developer-tools/developer-settings)
+that lifts its own limits.
+
+### What no field does
 
 These limit the harness, not the desktop. Applications name themselves, and
 keys, clicks and controls can start any program a menu or a terminal can. Use a

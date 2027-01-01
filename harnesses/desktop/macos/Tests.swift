@@ -48,7 +48,9 @@ struct Tests {
         let url = URL(string: "https://example.test/news?private=yes#part")!
         precondition(Document.displayURL(url) == "https://example.test/news")
         precondition(Document.webURL(url) == url)
-        precondition(Document.webURL(URL(string: "file:///tmp/x")) == nil)
+        let file = URL(string: "file:///tmp/a%20page.html")!
+        precondition(Document.webURL(file) == nil && Document.webURL(file, files: true) == file)
+        precondition(Document.webURL(URL(string: "file://server/share"), files: true) == nil)
         precondition(Document.webURL(URL(string: "https://user@example.test")) == nil)
         precondition(Document.text("  Hello\n  there ") == "Hello there")
         // Construct inert handles without querying any running application.
@@ -205,6 +207,17 @@ struct Tests {
         try await expectRefusal("Unknown or disallowed app. Expected an ID from apps.") { _ = try Desktop.resolveApp("Missing", in: apps) }
         let explicit = try Desktop.resolveApp("lab.Viewer", in: apps)
         precondition(explicit == "lab.Viewer")
+        let page = "file:///tmp/a%20page.html"
+        let site = try Document.address("example.test/news", files: false), opened = try Document.address(page, files: true)
+        precondition(site.absoluteString == "https://example.test/news" && opened.absoluteString == page)
+        for text in [page, "https://user:word@example.test", "javascript://x", "https://"] {
+            try await expectRefusal("Expected an HTTP(S) URL without credentials") { _ = try Document.address(text, files: false) }
+        }
+        for text in ["/tmp/page.html", "file://server/share", "file:///tmp/a page", "file:///tmp\\x"] {
+            try await expectRefusal("Expected an HTTP(S) URL without credentials, or file:/// and a whole path, with %20 for a space") {
+                _ = try Document.address(text, files: true)
+            }
+        }
         let root = URL(string: "https://example.test/?a=1#top")!
         precondition(Document.sameDestination(root, URL(string: "https://example.test?a=1#top")!))
         for other in ["https://example.test/?a=2#top", "https://example.test/?a=1",
