@@ -311,7 +311,14 @@ impl Thread {
             // As when it was interrupted, or could not reach its model.
             self.doubted = None;
             let why = self.agent.error(screen);
-            self.fail(why.unwrap_or_else(|| screen.end().to_owned()), now);
+            // Not the window itself: all that the thread works with may stand there, and this is kept and told.
+            let title = self.agent.about().title;
+            let unsaid = || {
+                format!(
+                    "{title} ended its turn without an answer or a word of why: its window may show more"
+                )
+            };
+            self.fail(why.unwrap_or_else(unsaid), now);
             self.strays();
         }
     }
@@ -348,7 +355,10 @@ impl Thread {
         }
         let by = who.unwrap_or(&self.id).to_owned();
         let mut began = json!({"kind": "turn", "state": "working"});
-        let prompted = if let Event::Prompt(prompt) | Event::Woken(prompt) = &event {
+        if let Event::Woken { why, .. } = &event {
+            began["woken"] = json!(whole(why));
+        }
+        let prompted = if let Event::Prompt(prompt) | Event::Woken { prompt, .. } = &event {
             began["prompt"] = json!(whole(prompt));
             true
         } else {
@@ -369,13 +379,11 @@ impl Thread {
         } else if prompted {
             let typed = matches!(event, Event::Prompt(_));
             self.typed &= !typed;
-            if let (Event::Woken(why), Some((helper, _))) = (&event, &self.reports)
-                && why.contains(helper)
-            {
-                self.reports = None;
-            }
-            if let Event::Woken(why) = &event {
-                self.left.retain(|left| !why.contains(&left.id));
+            // A person's words may have come with the report.
+            if let Event::Prompt(prompt) | Event::Woken { prompt, .. } = &event {
+                self.reports
+                    .take_if(|(helper, _)| prompt.contains(&*helper));
+                self.left.retain(|left| !prompt.contains(&left.id));
             }
             if self.state != State::Working {
                 self.work();
@@ -410,7 +418,7 @@ impl Thread {
     /// Takes what it tells of a turn, `who`'s if a helper's: `by` names it or the thread.
     fn takes(&mut self, event: Event, who: Option<&str>, by: &str, hook: UnixStream, now: Instant) {
         match event {
-            Event::Prompt(_) | Event::Woken(_) | Event::Starts => {}
+            Event::Prompt(_) | Event::Woken { .. } | Event::Starts => {}
             Event::Step(call) => self.step(who, by, call),
             Event::Stepped(done) => self.stepped(who, by, done),
             Event::Asks(mut questions) => {

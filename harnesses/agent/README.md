@@ -148,7 +148,7 @@ that of the last entry: read until `next` is past it, and later on from there.
 
 | `kind` | Fields |
 |---|---|
-| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
+| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, and with `woken` if all of that is the agent's own, as when helpers report, which only Claude Code tells: why, in its own words, or empty. The `prompt` still has all of it. Then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
 | `step` | `step` (an id), `tool`, what it `does`, with `helper` also `with_helper`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. Each may have [`more`](#claude-code) beside it. One that was cut short has no second entry, nor one of Codex that failed |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
@@ -179,8 +179,9 @@ holds what Codex runs hooks for, which is not its web search.
   to log in, fails the start with what the screen shows, and the user answers it by running `codex`.
 - **The turn.** The hooks decide what a thread does. When they leave a turn open, though Codex's window has said for 3
   s that it waits for a prompt, the turn failed, as when it was interrupted or the message was not taken: `error` has
-  what the window says of it, or else quotes the screen. A `Stop` hook of the user's that has Codex work on comes after
-  the harness has told of the turn as over; the thread is `working` again with its next step.
+  what the window says of it, or else that it says nothing, and not what else stands there. A `Stop` hook of the user's
+  that has Codex work on comes after the harness has told of the turn as over; the thread is `working` again with its
+  next step.
 - **Helpers under it.** A thread settles only when no helper under it works or ended its turn within the last 10 s, and
   its window then shows that it waits for a prompt. Until then it is `helpers_working`. Such a helper's report can start
   another turn, with Codex's `wake_on_agent_messages`, which is off by default, and no hook tells of that turn before
@@ -266,13 +267,14 @@ after a halt or for other options.
   missing. A halt ends them. Only Claude Code tells this: a thread of Codex may have left a server running though it has
   no `left`.
 - **Commands and edits.** The `result` of a command is what it printed, and after that its errors. The `input` of an
-  edit is a line with the file's name, then what goes, each line with `-`, and what comes, with `+`. That is no diff: it
-  may begin and end within a line, and where a file is written anew only what comes is known. Take the name from
-  `files`, not from that line. What else an edit's call or a command's result says, except what is false, null or empty,
-  is in `more`, such as `replace_all`, `backgroundTaskId` or `interrupted`. That is JSON as a text, which may be cut
-  like the others, and is none then: to parse it, take it from `thread_record`, as `thread_read` has 300 bytes of it.
-  With `persistedOutputSize` and `persistedOutputPath` there, the command printed that much, `result` has only the
-  beginning, and that file the whole output.
+  edit is a line with the file's name, then what goes, each line with `-`, and what comes, with `+`. That is no diff:
+  it may begin and end within a line, and where a file is written anew only what comes is known. An edit that Claude
+  Code refuses before it makes it, such as of a text that is not in the file, is no step: no hook tells of it, and only
+  the answer may. Take the name from `files`, not from that line. What else an edit's call or a command's result says,
+  except what is false, null or empty, is in `more`, such as `replace_all`, `backgroundTaskId` or `interrupted`. That
+  is JSON as a text, which may be cut like the others, and is none then: to parse it, take it from `thread_record`, as
+  `thread_read` has 300 bytes of it. With `persistedOutputSize` and `persistedOutputPath` there, the command printed
+  that much, `result` has only the beginning, and that file the whole output.
 - **Ends.** Its hooks tell of a turn that failed and of one that a person interrupted in the window.
 
 ## Building

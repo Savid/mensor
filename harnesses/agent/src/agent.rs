@@ -242,8 +242,8 @@ pub(crate) fn unseen(c: char) -> bool {
 pub(crate) enum Event {
     /// It was given this, which begins a turn or comes into the running one.
     Prompt(String),
-    /// The same, but it gave itself that, as when a helper reports.
-    Woken(String),
+    /// The same, but it gave itself that, as when a helper reports: `why`, in its own words, if it says.
+    Woken { prompt: String, why: String },
     /// The helper starts.
     Starts,
     /// A tool call begins.

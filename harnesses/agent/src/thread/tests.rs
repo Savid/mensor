@@ -401,12 +401,13 @@ fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
 #[test]
 fn a_window_is_believed_only_once_its_hooks_had_time() {
     let mut t = Told::new();
-    t.shows("Ready", "■ The model cannot be reached.", 3);
+    let window = "■ The model cannot be reached.\n› Ask anything";
+    t.shows("Ready", window, 3);
     assert!(t.thread.doubts() && t.thread.open());
     t.begin("Bash", &json!({"command": "true"}), &json!({}));
-    t.shows("Ready", "■ The model cannot be reached.", 3);
+    t.shows("Ready", window, 3);
     assert_eq!(t.thread.word(), "working");
-    t.shows("Ready", "■ The model cannot be reached.", 1);
+    t.shows("Ready", window, 1);
     assert_eq!(t.thread.word(), "error");
     assert!(t.thread.settled() && t.thread.error.contains("cannot be reached"));
     t.prompt("on", &json!({}));
@@ -589,7 +590,29 @@ fn a_turn_that_failed_has_the_window_s_words_for_it() {
     t.prompt("go", &json!({}));
     let none = "\u{203a} go\n  \u{25a0} no error\n\u{203a} Ask anything";
     t.shows("Ready", none, 5);
-    assert_eq!(t.thread.error, none);
+    assert!(t.thread.error.starts_with("Codex ended its turn without"));
+}
+
+#[test]
+fn a_window_that_does_not_say_why_a_turn_failed_is_not_told() {
+    let mut codex = Told::new();
+    codex.prompt("go", &json!({}));
+    codex.shows(
+        "Ready",
+        "\u{203a} go\n\u{2022} Ran cat .env\n  KEY=x\n\u{203a} Ask anything",
+        5,
+    );
+    let mut claude = Told::by(&Claude);
+    claude.prompt("go", &json!({}));
+    let rule = "\u{2500}".repeat(40);
+    let window =
+        format!("\u{276f} go\n\u{25cf} Bash(cat .env)\n  KEY=x\n{rule}\n\u{276f} \n{rule}");
+    claude.shows("\u{2733} Ready", &window, 5);
+    for t in [codex, claude] {
+        assert_eq!(t.thread.state.word(), "error");
+        let record = t.thread.record.page(0, usize::MAX).unwrap();
+        assert!(!json!([t.thread.error, record]).to_string().contains("KEY"));
+    }
 }
 
 #[test]
@@ -657,7 +680,7 @@ fn what_cannot_be_shown_whole_is_not_allowed() {
 fn what_began_in_a_turn_that_failed_is_left_running_too() {
     let mut t = Told::by(&Claude);
     let call = json!({"tool_name": "Bash", "tool_input": {"command": "make"}, "tool_use_id": "1"});
-    for id in ["b1", "b2"] {
+    for id in ["b1", "b2", "b3"] {
         t.done(&call, &json!({"backgroundTaskId": id}), &json!({}));
     }
     t.hook("StopFailure", &json!({}), json!({"error": "server_error"}));
@@ -668,16 +691,25 @@ fn what_began_in_a_turn_that_failed_is_left_running_too() {
             .map(|left| left.id.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(left(&t), ["b1", "b2"]);
+    assert_eq!(left(&t), ["b1", "b2", "b3"]);
     assert_eq!(t.thread.left[0].what, "make");
-    t.prompt("<task-notification><task-id>b1</task-id>", &json!({}));
+    let over = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"Build &amp; test\" completed (exit code 0)</summary>\n</task-notification>";
+    t.prompt(over, &json!({}));
+    let with_words = over.replace("b1", "b3") + "\nAnd what of it?";
+    t.prompt(&with_words, &json!({}));
     let stop =
         json!({"tool_name": "TaskStop", "tool_input": {"task_id": "b2"}, "tool_use_id": "2"});
     t.hook("PreToolUse", &json!({}), stop.clone());
     t.done(&stop, &json!({"task_id": "b2"}), &json!({}));
     assert!(left(&t).is_empty(), "{:?}", left(&t));
-    // That was a command, and no helper.
     let entries = t.thread.record.page(0, usize::MAX).unwrap();
+    // Nobody else gave it that.
+    let woken = entries.iter().find(|one| one["prompt"] == over).unwrap();
+    let why = "Background command \"Build & test\" completed (exit code 0)";
+    assert_eq!(woken["woken"], why);
+    let typed = entries.iter().find(|one| one["prompt"] == with_words);
+    assert!(typed.unwrap()["woken"].is_null());
+    // What was stopped was a command, and no helper.
     let stops = entries.iter().filter(|one| one["tool"] == "TaskStop");
     let does: Vec<_> = stops
         .map(|one| (&one["does"], &one["with_helper"]))

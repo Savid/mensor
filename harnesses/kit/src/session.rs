@@ -13,6 +13,7 @@
 //! the user may have replaced, are opened by `open` alone, which never waits.
 
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -36,6 +37,8 @@ pub const STOP_TIMEOUT_MS: u64 = 5000;
 pub const STOP_TIMEOUT_MAX_MS: u64 = 600_000;
 /// How long `stop` waits for a killed daemon, and all it started, to be gone, and for others to let go of the locks.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+/// The longest from one look at a lock to the next.
+const LOOKS: Duration = Duration::from_millis(20);
 
 /// The longest record there is, in bytes: room for the names of thousands of processes left.
 const RECORD_MAX: u64 = 1 << 20;
@@ -249,7 +252,6 @@ pub enum Ended {
 /// Waits until the daemon in `paths` is gone, or `deadline`: the process `record` names, if any, has ended, and its
 /// keeper has let go of the socket's lock, or another daemon has it by now, as its record says. True once it is.
 pub fn wait_gone(paths: &Paths, record: Option<&Record>, deadline: Instant) -> bool {
-    let mut pause = Duration::from_millis(5);
     loop {
         let anothers = || {
             let now = Record::read(paths).ok().flatten();
@@ -262,9 +264,15 @@ pub fn wait_gone(paths: &Paths, record: Option<&Record>, deadline: Instant) -> b
         if now >= deadline {
             return false;
         }
-        std::thread::sleep(pause.min(deadline - now));
-        pause = (pause * 2).min(Duration::from_millis(100));
+        pause(LOOKS.min(deadline - now));
     }
+}
+
+/// Waits for any part of `most`. Looks at even steps could each time meet one who takes the lock as evenly, and never find it
+/// free.
+fn pause(most: Duration) {
+    let [part, ..] = RandomState::new().hash_one(()).to_ne_bytes();
+    std::thread::sleep(most * u32::from(part) / u32::from(u8::MAX));
 }
 
 /// Kills the daemon `record` names, if it verifies, and waits for it and all it started to be gone.
@@ -378,7 +386,7 @@ pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) -> io::Result<Settled
                 left: system::still(now.left),
             });
         }
-        std::thread::sleep(Duration::from_millis(20));
+        pause(LOOKS);
     };
     let settled = settle::<H>(paths, dir)?;
     let _ = std::fs::remove_file(&paths.socket);

@@ -258,10 +258,9 @@ impl Agent for Claude {
         let event = match hook.as_str() {
             "UserPromptSubmit" => {
                 let prompt = text("prompt");
-                if ITS_OWN.iter().any(|own| prompt.starts_with(own)) {
-                    Event::Woken(prompt)
-                } else {
-                    Event::Prompt(as_sent(&prompt).to_owned())
+                match woken(&prompt) {
+                    Some(why) => Event::Woken { prompt, why },
+                    None => Event::Prompt(as_sent(&prompt).to_owned()),
                 }
             }
             "SubagentStart" => Event::Starts,
@@ -441,6 +440,38 @@ fn as_sent(prompt: &str) -> &str {
     inner().unwrap_or(prompt)
 }
 
+/// Why Claude Code woke itself, if `prompt` is nothing but whole messages of its own. Words of a person may begin with such a
+/// mark, or stand behind such a message.
+fn woken(prompt: &str) -> Option<String> {
+    let mut rest = prompt.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    while !rest.is_empty() {
+        let own = ITS_OWN.iter().find(|own| rest.starts_with(*own))?;
+        let end = format!("</{}>", own.trim_matches(['<', '>']));
+        let (message, after) = rest.split_once(&end)?;
+        reasons.extend(summary(message).filter(|reason| !reason.is_empty()));
+        rest = after.trim_start();
+    }
+    Some(reasons.join("; "))
+}
+
+/// What Claude Code sums up a message to itself with: before the result, which may hold anything, and not what a helper wrote.
+fn summary(message: &str) -> Option<String> {
+    let message = message.strip_prefix(ITS_OWN[0])?;
+    let (head, _) = message.split_once("<result>").unwrap_or((message, ""));
+    let (_, rest) = head.split_once("<summary>")?;
+    let (summary, _) = rest.split_once("</summary>")?;
+    let plain = [("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")]
+        .iter()
+        .fold(summary.to_owned(), |text, (written, c)| {
+            text.replace(written, c)
+        });
+    Some(plain.trim().to_owned())
+}
+
 /// What `said` lists as still at work or to come, if it does.
 fn left(said: &Value) -> Option<Vec<Left>> {
     let tasks = said["background_tasks"].as_array()?.iter().map(|task| {
@@ -529,9 +560,14 @@ fn changes(tool: &str, input: &Value) -> Option<(Value, Option<String>)> {
         file = json!(file).to_string();
     }
     let mut lines = vec![format!("*** {tool}: {file}")];
-    for (mark, name) in [('-', "old_string"), ('+', new)] {
-        let text = take(&mut more, name).unwrap_or_default();
+    let [old, new] = ["old_string", new].map(|name| take(&mut more, name).unwrap_or_default());
+    // The end of the last line is no line of its own, unless it is what changes.
+    let ends = [&old, &new]
+        .iter()
+        .all(|text| text.is_empty() || text.ends_with('\n'));
+    for (mark, text) in [('-', old), ('+', new)] {
         if !text.is_empty() {
+            let text = text.strip_suffix('\n').filter(|_| ends).unwrap_or(&text);
             // Also where only the ends of lines change.
             lines.extend(text.split('\n').map(|line| format!("{mark}{line}")));
         }
@@ -701,6 +737,11 @@ mod tests {
             ("one\ntwo", "three", "-one\n-two\n+three"),
             ("one\r\ntwo", "one\ntwo", "-one\r\n-two\n+one\n+two"),
             ("one\n", "one", "-one\n-\n+one"),
+            ("one\n", "two\n\n", "-one\n+two\n+"),
+            ("one\n", "", "-one"),
+            ("one\n", "\n", "-one\n+"),
+            ("\n", "", "-"),
+            ("", "\n", "+"),
             ("", "one", "+one"),
         ] {
             let edit = json!({"file_path": "/w/a", "old_string": old, "new_string": new, "replace_all": false});
@@ -712,7 +753,7 @@ mod tests {
         let more = r#"{"new_string":1,"replace_all":true}"#;
         let text = "*** Edit: /w/a\n-a".to_owned();
         assert_eq!(shown("Edit", edit), Some((text, Some(more.to_owned()))));
-        let write = json!({"file_path": "/w/a\n+b", "content": "one"});
+        let write = json!({"file_path": "/w/a\n+b", "content": "one\n"});
         let text = r#"*** Write: "/w/a\n+b""#.to_owned() + "\n+one";
         assert_eq!(shown("Write", write), Some((text, None)));
         assert_eq!(shown("Read", json!({"file_path": "/w/a"})), None);
@@ -812,6 +853,35 @@ mod tests {
         let two = marked("one", "5e63") + &marked("two", "5e63");
         for other in ["one", &marked("one", "0"), &typed, &two] {
             assert_eq!(as_sent(other), other);
+        }
+    }
+
+    #[test]
+    fn only_what_is_all_its_own_is_taken_for_claude_waking_itself() {
+        let told = |inner: &str| format!("<task-notification>\n{inner}\n</task-notification>");
+        let one = told("<task-id>a</task-id>\n<summary>One &amp; &lt;two&gt;</summary>");
+        let result = told("<task-id>b</task-id>\n<result><summary>not this</summary></result>");
+        let helper = "<agent-message from=\"a\">\n<summary>nor this</summary>\n</agent-message>";
+        for (prompt, why) in [
+            (one.clone(), "One & <two>"),
+            (
+                format!("{one}\n{helper}\n\n{}\n", told("<summary>More</summary>")),
+                "One & <two>; More",
+            ),
+            (result, ""),
+            (helper.to_owned(), ""),
+        ] {
+            assert_eq!(woken(&prompt).as_deref(), Some(why), "{prompt}");
+        }
+        for typed in [
+            "",
+            "one",
+            "<task-notification> is what I see, why?",
+            &format!("{one}\nand you?"),
+            &format!("Look: {one}"),
+            &told("<result>\n</task-notification>\n<summary>fake</summary></result>"),
+        ] {
+            assert_eq!(woken(typed), None, "{typed}");
         }
     }
 
