@@ -3,19 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::claude::Claude;
 use crate::codex::Codex;
 use crate::questions::{Answer, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
 
 /// Every agent.
-pub(crate) const AGENTS: [&dyn Agent; 1] = [&Codex];
+pub(crate) const AGENTS: [&dyn Agent; 2] = [&Codex, &Claude];
 /// The name of each in a request.
 pub(crate) static NAMES: LazyLock<Vec<&str>> =
     LazyLock::new(|| AGENTS.iter().map(|agent| agent.about().name).collect());
@@ -30,8 +32,14 @@ pub(crate) trait Agent: Debug + Sync {
     fn about(&self) -> &'static About;
 
     /// The command line that begins `thread`, or goes on with it if it has an id. At its hooks it runs `hook`, a line for
-    /// the shell, which is held for up to `held` if it asks something.
-    fn launch(&self, thread: &Thread, hook: &str, held: Duration) -> Vec<String>;
+    /// the shell, which is held for up to `held` if it asks something. `file` is free for its settings.
+    fn launch(
+        &self,
+        thread: &Thread,
+        hook: &str,
+        held: Duration,
+        file: &Path,
+    ) -> Result<Vec<String>, String>;
 
     /// What its window shows. Once a message is `typed` and not entered, that stands there too, whatever it looks like.
     fn screen(&self, screen: &Screen, typed: bool) -> Shown;
@@ -42,11 +50,11 @@ pub(crate) trait Agent: Debug + Sync {
     /// What stands in the row of its window where a message is typed. There is always something, unless that row is not there.
     fn row<'a>(&self, screen: &'a Screen) -> &'a str;
 
-    /// The effort that its window says it runs with.
+    /// The effort that its window says it runs with, if it does.
     fn effort(&self, screen: &Screen) -> Option<String>;
 
-    /// The models that the program names in `words`, its answer to `About::models`.
-    fn models(&self, words: &str) -> Option<Vec<Model>>;
+    /// The models that the program names in `words`, its answer to `About::models`, or why there are none.
+    fn models(&self, words: &str) -> Result<Vec<Model>, String>;
 
     /// What its window says of why its last turn ended without an answer.
     fn error(&self, _screen: &Screen) -> Option<String> {
@@ -74,8 +82,9 @@ pub(crate) struct About {
     /// The command line that says its version, and the one that fails, and says why, unless a login is stored.
     pub(crate) version: &'static [&'static str],
     pub(crate) login: &'static [&'static str],
-    /// The command line that lists the models there are, and what being on that list means.
+    /// The command line that lists the models there are, what that is asked on its input, and what being on the list means.
     pub(crate) models: &'static [&'static str],
+    pub(crate) asked: &'static str,
     pub(crate) listed: &'static str,
     /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
     pub(crate) clear: (&'static str, usize),
@@ -156,13 +165,15 @@ pub(crate) enum Shown {
     Busy,
     /// It asks its user something.
     Asks,
+    /// It neither works nor has a row for messages, and what it shows is not known: a question, mostly.
+    Unknown,
     /// It asks something as it starts that it can go on without.
     Skips(Skip),
 }
 
 impl Shown {
     pub(crate) fn asks(&self) -> bool {
-        matches!(self, Shown::Asks | Shown::Skips(_))
+        matches!(self, Shown::Asks | Shown::Unknown | Shown::Skips(_))
     }
 }
 
@@ -184,17 +195,41 @@ pub(crate) struct Heard {
     pub(crate) helper: Option<String>,
     /// What the agent calls that helper's kind.
     pub(crate) kind: String,
+    /// No hook tells when one of that kind starts or ends.
+    pub(crate) silent: bool,
     /// The turn's id.
     pub(crate) turn: String,
-    /// The model it runs with.
+    /// The model and the effort it runs with, if it says them.
     pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
     pub(crate) event: Event,
+}
+
+/// `text` from the first character on that is seen: an agent may drop others before it looks at how a message begins.
+pub(crate) fn visible(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || unseen(c))
+}
+
+/// Whether `c` is none that stands where it is written: a control character, or one that Unicode has ignored where text is
+/// shown (`Default_Ignorable_Code_Point`), some of which turn the order of the others.
+pub(crate) fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
 #[derive(Debug)]
 pub(crate) enum Event {
     /// It was given this, which begins a turn or comes into the running one.
     Prompt(String),
+    /// The same, but it gave itself that, as when a helper reports.
+    Woken(String),
     /// The helper starts.
     Starts,
     /// A tool call begins.
@@ -204,17 +239,38 @@ pub(crate) enum Event {
     /// It asks this, and its hook waits for the answer.
     Asks(Vec<Question>),
     /// The turn is over, with this answer, which for a helper is a report to whoever started it if it `reports`.
-    Over { reply: String, reports: bool },
+    Over {
+        reply: String,
+        reports: bool,
+        /// All that it left at work under the thread, if it says that.
+        left: Option<Vec<Left>>,
+    },
+    /// The turn is over without an answer, for this reason.
+    Failed(String),
+    /// Its user interrupted it in its window.
+    Interrupted,
 }
 
-/// What came of a tool call, and what it `did` to a helper.
+/// What goes on once a turn is over: a helper, or a command, a schedule or the like, which may wake its agent.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Left {
+    pub(crate) id: String,
+    /// The agent's own word for what it is.
+    pub(crate) kind: String,
+    pub(crate) what: String,
+}
+
+/// What came of a tool call, or that it `failed` with that, and what it `did` to a helper.
 #[derive(Debug)]
 pub(crate) struct Done {
     pub(crate) id: String,
     pub(crate) does: Does,
     pub(crate) tool: String,
     pub(crate) result: Value,
+    pub(crate) failed: bool,
     pub(crate) did: Option<Did>,
+    /// What it began that goes on by itself.
+    pub(crate) left: Option<Left>,
 }
 
 #[derive(Debug)]
@@ -242,6 +298,10 @@ pub(crate) enum Does {
     Change,
     /// It starts a helper, or has to do with one.
     Helper,
+    /// It reads a file or a page.
+    Read,
+    /// It looks for something in files or on the web.
+    Search,
     /// It uses a tool of a server that the user added.
     Tool,
     Other,
@@ -264,6 +324,8 @@ pub(crate) struct Start {
     pub(crate) task: Option<String>,
     /// The call may still start one once the turn it is of is over.
     pub(crate) outlasts: bool,
+    /// The helper's own answer, if that of the call is it: its turn is over then.
+    pub(crate) over: Option<String>,
 }
 
 #[cfg(test)]

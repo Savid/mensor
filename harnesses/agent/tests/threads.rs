@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "threads/claude.rs"]
+mod claude;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-harness");
 
 struct Session {
@@ -18,6 +21,8 @@ struct Session {
     bin: PathBuf,
     env: Vec<(&'static str, &'static str)>,
     policy: String,
+    agent: &'static str,
+    options: Value,
     /// The first thread's id.
     thread: OnceCell<Value>,
 }
@@ -38,6 +43,8 @@ impl Session {
             bin: BIN.into(),
             env: env.to_vec(),
             policy: "{}".to_owned(),
+            agent: "codex",
+            options: json!(["model=gpt-x", "effort=low"]),
             thread: OnceCell::new(),
         }
     }
@@ -94,7 +101,7 @@ impl Session {
     fn try_start(&self, prompt: &str) -> Value {
         self.ask(
             "thread_start",
-            json!({"agent": "codex", "prompt": prompt, "folder": self.folder(), "options": ["model=gpt-x", "effort=low"]}),
+            json!({"agent": self.agent, "prompt": prompt, "folder": self.folder(), "options": self.options}),
         )
     }
 
@@ -248,6 +255,12 @@ fn sh(script: &str, from: &str, to: &Path) {
 fn kill(pid: &str) {
     let killed = Command::new("kill").args(["-9", pid]).status().unwrap();
     assert!(killed.success());
+    // Its terminal may take a moment to see that.
+    let until = Instant::now() + Duration::from_secs(5);
+    while Path::new("/proc").join(pid).exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
 }
 
 #[test]
@@ -1121,9 +1134,26 @@ fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() 
 #[test]
 fn a_message_that_codex_takes_as_a_command_is_refused() {
     let s = Session::new();
-    for text in ["!touch made", "  /quit"] {
+    for text in ["!touch made", "  /quit", "\u{feff}/quit"] {
         assert_eq!(reason(&s.try_start(text)), "refused");
     }
+}
+
+/// Before anything is started or typed, however far into the message it is.
+#[test]
+fn a_message_with_a_control_character_is_refused() {
+    let s = Session::new();
+    let text = format!("Echo {}\u{1b}[31m", "word ".repeat(1000));
+    let refused = s.try_start(&text);
+    assert_eq!(reason(&refused), "refused", "{refused}");
+    let threads = s.ask("threads", json!({}));
+    assert_eq!(threads["facts"]["threads"], json!([]), "{threads}");
+    s.start("Echo one\ttab\nand a line");
+    s.wait();
+    assert_eq!(reason(&s.send(&text)), "refused");
+    // Nothing of it is in the row.
+    assert_eq!(reason(&s.send("Echo two")), "done");
+    assert!(view(&s.wait()).ends_with("two"));
 }
 
 /// No hook tells of either: Codex's window does.

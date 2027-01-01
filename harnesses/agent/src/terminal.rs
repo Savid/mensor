@@ -34,6 +34,8 @@ pub(crate) struct Screen {
     pub(crate) title: String,
     /// The rows that hold text.
     pub(crate) text: String,
+    /// The column of the cursor, from 0.
+    pub(crate) column: u64,
 }
 
 impl Screen {
@@ -106,6 +108,7 @@ impl Terminal {
                 .unwrap_or_default()
                 .to_owned(),
             text: rows.collect::<Vec<_>>().join("\n"),
+            column: facts["cursor"]["col"].as_u64().unwrap_or_default(),
         })
     }
 

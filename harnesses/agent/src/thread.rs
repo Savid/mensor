@@ -10,7 +10,7 @@ use harness_kit::reply::{cap, clip};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Call, Does, Done, Event, Heard, Options, Shown};
+use crate::agent::{Agent, Call, Did, Does, Done, Event, Heard, Left, Options, Shown};
 use crate::helpers::{Helper, Helpers};
 use crate::questions::{Answer, Open, Questions};
 use crate::record::Record;
@@ -18,6 +18,8 @@ use crate::terminal::{Screen, Terminal};
 
 /// The most bytes of a step's input or result, where a few steps are told of.
 pub(crate) const CUT: usize = 300;
+/// Of how many things that a turn left at work a reply tells.
+pub(crate) const LEFT: usize = 20;
 /// The most files that a step names.
 const FILES: usize = 100;
 /// The most characters of a text in the record.
@@ -59,7 +61,7 @@ pub(crate) struct Step {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     files: Vec<String>,
     tool: String,
-    /// `running` or `done`; `unfinished` if the turn ended first.
+    /// `running`, `done` or `failed`; `unfinished` if the turn ended first.
     state: &'static str,
     input: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -146,6 +148,8 @@ pub(crate) struct Thread {
     pub(crate) helpers: Helpers,
     /// The last of them to end its turn, and when, until its report can wake this thread no more.
     pub(crate) reports: Option<(String, Instant)>,
+    /// What else its turns left at work. It holds nobody up, as a server never ends.
+    pub(crate) left: Vec<Left>,
     /// When its turn began, and how long that took.
     began: Instant,
     took: Option<Duration>,
@@ -188,6 +192,7 @@ impl Thread {
             record,
             helpers: Helpers::default(),
             reports: None,
+            left: Vec::new(),
             began: Instant::now(),
             took: None,
         }
@@ -273,6 +278,8 @@ impl Thread {
     pub(crate) fn seen(&mut self, screen: &Screen, now: Instant) {
         self.seen_at = now;
         let shown = self.agent.screen(screen, self.draft);
+        // What a hook tells of may stand in its window too.
+        let asks = shown.asks() && self.questions.open.is_empty();
         let ready = matches!(shown, Shown::Ready);
         if let Some(effort) = self.agent.effort(screen) {
             self.runs.insert("effort", effort);
@@ -284,7 +291,7 @@ impl Thread {
             self.reports = None;
         }
         self.window = None;
-        if !(shown.asks() || ready && self.open()) {
+        if !(asks || ready && self.open()) {
             self.doubted = None;
             return;
         }
@@ -292,13 +299,14 @@ impl Thread {
         if now.duration_since(*self.doubted.get_or_insert(now)) < WATCH {
             return;
         }
-        if shown.asks() {
+        if asks {
             self.window = Some(screen.end().to_owned());
         } else {
             // As when it was interrupted, or could not reach its model.
             self.doubted = None;
             let why = self.agent.error(screen);
             self.fail(why.unwrap_or_else(|| screen.end().to_owned()), now);
+            self.strays();
         }
     }
 
@@ -311,8 +319,10 @@ impl Thread {
             session,
             helper,
             kind,
+            silent,
             turn,
             model,
+            effort,
             event,
         } = heard;
         // One that the agent's window started as a thread has a session of its own.
@@ -320,12 +330,19 @@ impl Thread {
         let is_beside = helper.is_none() && beside.is_some();
         let who = helper.or(beside);
         let who = who.as_deref();
-        if let (None, Some(model)) = (who, model) {
-            self.runs.insert("model", model);
+        // One that never began is the agent's own, as for what it suggests to its user.
+        if matches!(event, Event::Over { .. })
+            && who.is_some_and(|id| self.helpers.get(id).is_none())
+        {
+            return;
+        }
+        if who.is_none() {
+            self.runs.extend(model.map(|model| ("model", model)));
+            self.runs.extend(effort.map(|effort| ("effort", effort)));
         }
         let by = who.unwrap_or(&self.id).to_owned();
         let mut began = json!({"kind": "turn", "state": "working"});
-        let prompted = if let Event::Prompt(prompt) = &event {
+        let prompted = if let Event::Prompt(prompt) | Event::Woken(prompt) = &event {
             began["prompt"] = json!(whole(prompt));
             true
         } else {
@@ -335,7 +352,8 @@ impl Thread {
         if let Some(id) = who {
             if !matches!(event, Event::Stepped(_)) {
                 let starts = matches!(event, Event::Starts);
-                let helper = Helper::new(id, kind, turn, is_beside);
+                let mut helper = Helper::new(id, kind, turn, is_beside);
+                helper.silent = silent;
                 let began_so = self.helpers.at_work(helper, starts);
                 self.introduce();
                 if began_so || prompted {
@@ -343,7 +361,16 @@ impl Thread {
                 }
             }
         } else if prompted {
-            self.typed = false;
+            let typed = matches!(event, Event::Prompt(_));
+            self.typed &= !typed;
+            if let (Event::Woken(why), Some((helper, _))) = (&event, &self.reports)
+                && why.contains(helper)
+            {
+                self.reports = None;
+            }
+            if let Event::Woken(why) = &event {
+                self.left.retain(|left| !why.contains(&left.id));
+            }
             if self.state != State::Working {
                 self.work();
                 self.reply.clear();
@@ -354,20 +381,35 @@ impl Thread {
             if let Event::Prompt(prompt) = &event {
                 self.took_in(&words(prompt));
             }
-        } else if matches!(event, Event::Step(_) | Event::Asks(_) | Event::Over { .. })
-            && self.state != State::Working
+        } else if matches!(
+            event,
+            Event::Step(_) | Event::Asks(_) | Event::Over { .. } | Event::Failed(_)
+        ) && self.state != State::Working
         {
             // It works again of its own, as after a helper's report.
             self.work();
             self.note(None, began);
         }
+        let ends = matches!(
+            event,
+            Event::Over { .. } | Event::Failed(_) | Event::Interrupted
+        );
+        self.takes(event, who, &by, hook, now);
+        if ends {
+            self.strays();
+        }
+        self.introduce();
+    }
+
+    /// Takes what it tells of a turn, `who`'s if a helper's: `by` names it or the thread.
+    fn takes(&mut self, event: Event, who: Option<&str>, by: &str, hook: UnixStream, now: Instant) {
         match event {
-            Event::Prompt(_) | Event::Starts => {}
-            Event::Step(call) => self.step(who, &by, call),
-            Event::Stepped(done) => self.stepped(who, &by, done),
+            Event::Prompt(_) | Event::Woken(_) | Event::Starts => {}
+            Event::Step(call) => self.step(who, by, call),
+            Event::Stepped(done) => self.stepped(who, by, done),
             Event::Asks(mut questions) => {
                 for one in &mut questions {
-                    one.text = whole(&one.text);
+                    (one.text, one.cut) = cap(&one.text, WHOLE);
                     for choice in &mut one.choices {
                         // On one line, as an answer has to be.
                         choice.label = whole(&choice.label.replace(char::is_control, " "));
@@ -380,8 +422,12 @@ impl Thread {
                 entry["state"] = json!("open");
                 self.record.add(entry);
             }
-            Event::Over { reply, reports } => {
-                self.helpers.over(&by);
+            Event::Over {
+                reply,
+                reports,
+                left,
+            } => {
+                self.helpers.over(by);
                 if let Some(id) = who {
                     self.rest(id, State::Idle, &reply);
                     if reports {
@@ -389,11 +435,27 @@ impl Thread {
                     }
                 } else {
                     self.reply = reply;
+                    if let Some(left) = left {
+                        self.leaves(left);
+                    }
                     self.over(State::Idle, now);
                 }
             }
+            Event::Failed(why) => {
+                self.helpers.over(by);
+                if let Some(id) = who {
+                    self.rest(id, State::Error, "");
+                } else {
+                    self.fail(why, now);
+                }
+            }
+            Event::Interrupted => {
+                self.helpers.over(by);
+                if who.is_none() && self.state == State::Working {
+                    self.over(State::Interrupted, now);
+                }
+            }
         }
-        self.introduce();
     }
 
     /// Answers the question `id`, or says why that cannot be.
@@ -464,22 +526,66 @@ impl Thread {
         self.steps.push_back(step);
     }
 
-    /// Takes that a step is done, and what it `did` to a helper.
+    /// Takes that a step is done.
     fn stepped(&mut self, who: Option<&str>, by: &str, done: Done) {
+        let state = if done.failed { "failed" } else { "done" };
         let result = plain(&done.result);
         self.note(
             who,
-            json!({"kind": "step", "step": done.id, "tool": done.tool, "does": done.does, "state": "done", "result": whole(&result)}),
+            json!({"kind": "step", "step": done.id, "tool": done.tool, "does": done.does, "state": state, "result": whole(&result)}),
         );
         if let Some(step) = self.steps.iter_mut().find(|s| s.id == done.id) {
-            step.state = "done";
+            step.state = state;
             step.result = end(&result);
         }
+        // If the turn ends well, its end tells what there is.
+        if let Some(left) = done.left {
+            self.left.push(short(left));
+        }
+        if let Some(Did::Interrupted(id)) = &done.did {
+            self.left.retain(|left| left.id != *id);
+        }
         let agent = self.agent;
+        let over = match &done.did {
+            Some(Did::Started(start)) => start.helper.clone().zip(start.over.clone()),
+            _ => None,
+        };
         if let Some(id) = done
             .did
             .and_then(|did| self.helpers.answered(agent, who, by, &done.id, did))
         {
+            self.rest(&id, State::Interrupted, "");
+        }
+        if let Some((id, reply)) = over
+            && self.working().any(|helper| helper.id == id)
+        {
+            self.rest(&id, State::Idle, &reply);
+        }
+    }
+
+    /// Its turn `left` all this at work. The helpers that it started and that are not among them have ended, which no hook
+    /// told.
+    fn leaves(&mut self, left: Vec<Left>) {
+        let at_work = |id: &str| left.iter().any(|left| left.id == id);
+        let gone = |helper: &&Helper| helper.under(&self.id) && !at_work(&helper.id);
+        let gone: Vec<_> = (self.working().filter(gone))
+            .map(|helper| helper.id.clone())
+            .collect();
+        for id in gone {
+            self.rest(&id, State::Interrupted, "");
+        }
+        let helper = |id: &str| self.helpers.list.iter().any(|helper| helper.id == id);
+        let left = left.into_iter().filter(|left| !helper(&left.id));
+        self.left = left.map(short).collect();
+    }
+
+    /// Once the thread rests, and all helpers whose end is told, so do the others: their calls ended with the turns.
+    fn strays(&mut self) {
+        if self.state == State::Working || self.working().any(|helper| !helper.silent) {
+            return;
+        }
+        let strays: Vec<_> = self.working().map(|helper| helper.id.clone()).collect();
+        for id in strays {
             self.rest(&id, State::Interrupted, "");
         }
     }
@@ -580,6 +686,7 @@ impl Thread {
         self.window = None;
         self.typed = false;
         self.sent.clear();
+        self.left.clear();
         self.draft = false;
         self.doubted = None;
         self.reports = None;
@@ -615,6 +722,13 @@ fn words(text: &str) -> String {
 /// `text` as the record holds it.
 fn whole(text: &str) -> String {
     cap(text, WHOLE).0
+}
+
+fn short(left: Left) -> Left {
+    Left {
+        what: clip(&left.what, CUT).to_owned(),
+        ..left
+    }
 }
 
 fn plain(value: &Value) -> String {

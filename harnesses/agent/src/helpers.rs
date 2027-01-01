@@ -26,6 +26,8 @@ pub(crate) struct Helper {
     beside: bool,
     /// The call that started it.
     call: String,
+    /// No hook tells of its end, as none told of its start.
+    pub(crate) silent: bool,
     pub(crate) state: State,
     /// Its last turn's id.
     turn: String,
@@ -45,6 +47,11 @@ impl Helper {
 
     pub(crate) fn works(&self) -> bool {
         self.state == State::Working
+    }
+
+    /// Whether it is surely the one named `id` that started it.
+    pub(crate) fn under(&self, id: &str) -> bool {
+        self.under.as_deref() == Some(id)
     }
 
     pub(crate) fn facts(&self) -> Value {
@@ -130,6 +137,7 @@ impl Helpers {
         let Some(helper) = self.get(id) else {
             return false;
         };
+        helper.silent &= !starts;
         // Another hook of a turn may come after that was interrupted.
         let late = helper.state == State::Interrupted && helper.turn == turn;
         if helper.works() || late {

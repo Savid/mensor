@@ -1,8 +1,8 @@
 //! What an agent's program says of itself: whether it is here, new enough and logged in, and with which models it can run.
 
-use std::io::{ErrorKind, PipeReader, Read as _, pipe};
+use std::io::{ErrorKind, PipeReader, Read as _, Write as _, pipe};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -58,12 +58,14 @@ pub(crate) fn check(about: &About) -> (Value, Option<String>) {
 
 /// The models that `agent`'s program lists, each with at most so many bytes `about` it.
 pub(crate) fn models(agent: &dyn Agent) -> Result<Vec<Model>, String> {
-    let argv = agent.about().models;
-    let (_, list, more) = run(argv, LIST)?;
-    let Some(mut models) = agent.models(&list) else {
-        let words = if list.is_empty() { more } else { list };
-        let line = argv.join(" ");
-        return Err(format!("`{line}` lists none: {}", clip(&words, WORDS)));
+    let about = agent.about();
+    let none = |why: &str| format!("{} lists no models: {}", about.title, clip(why, WORDS));
+    let (_, list, more) = run(about.models, about.asked, LIST).map_err(|why| none(&why))?;
+    let mut models = match agent.models(&list) {
+        Ok(models) if models.is_empty() => return Err(none("its list is empty")),
+        Ok(models) => models,
+        Err(_) if list.is_empty() && !more.is_empty() => return Err(none(&more)),
+        Err(why) => return Err(none(&why)),
     };
     for model in &mut models {
         model.about = clip(&model.about, WORDS).to_owned();
@@ -73,7 +75,7 @@ pub(crate) fn models(agent: &dyn Agent) -> Result<Vec<Model>, String> {
 
 /// Runs `argv`: whether it succeeded, and the beginning of what it said.
 fn ask(argv: &[&str]) -> Result<(bool, String), String> {
-    let (well, words, more) = run(argv, MOST)?;
+    let (well, words, more) = run(argv, "", MOST)?;
     let words = [words, more].join("\n");
     Ok((well, clip(words.trim(), WORDS).to_owned()))
 }
@@ -89,18 +91,22 @@ fn read(from: PipeReader, most: u64) -> Receiver<String> {
     told
 }
 
-/// Runs `argv`: whether it succeeded, and what it said on its output and as errors, `most` bytes of each. Once this
-/// returns, nothing that it started runs, unless that left its group.
-fn run(argv: &[&str], most: u64) -> Result<(bool, String, String), String> {
+/// Runs `argv` with the line `asked` on its input: whether it succeeded, and what it said on its output and as errors,
+/// `most` bytes of each. Once this returns, nothing that it started runs, unless that left its group.
+fn run(argv: &[&str], asked: &str, most: u64) -> Result<(bool, String, String), String> {
     let (program, rest) = argv.split_first().ok_or("no program")?;
     let failed = |e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => format!("{program} is not in PATH"),
         _ => format!("{program}: {e}"),
     };
     let ((said, output), (warned, errors)) = (pipe().map_err(failed)?, pipe().map_err(failed)?);
+    // A pipe holds a line before anybody reads it.
+    let (input, mut ask) = pipe().map_err(failed)?;
+    ask.write_all(asked.as_bytes()).map_err(failed)?;
+    drop(ask);
     let mut child = Command::new(program)
         .args(rest)
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(output)
         .stderr(errors)
         .process_group(0)
@@ -126,8 +132,7 @@ fn run(argv: &[&str], most: u64) -> Result<(bool, String, String), String> {
         Some((words, more)) if !over => Ok((well, words, more)),
         _ if Instant::now() < until => Err(GONE.to_owned()),
         _ => Err(format!(
-            "`{}` gave no answer within {} s",
-            argv.join(" "),
+            "{program} gave no answer within {} s",
             ANSWER.as_secs()
         )),
     }
