@@ -613,7 +613,7 @@ thread_start with its project and key finds it again"
                 };
                 self.record(entry, trace, "started")
             }
-            Err(failure) if failure.answered() => {
+            Err((failure, false)) => {
                 self.ledger.unanswered.remove(&label);
                 match self.save() {
                     Ok(()) => Amp::failed(&failure),
@@ -621,7 +621,7 @@ thread_start with its project and key finds it again"
                 }
             }
             // The thread may have been made with its answer lost or too long to read: then it carries the label.
-            Err(failure) => {
+            Err((failure, true)) => {
                 trace.push("lost", &failure.describe());
                 let why = match self.find(&label, until) {
                     Ok(Some(meta)) => {
@@ -866,12 +866,18 @@ policy's most at once is {most}: {next}",
         let id = ledger::message_id(&thread, entry.sends, text);
         let body = json!({"message": text, "messageID": id, "steer": steer});
         let sent = time::now();
-        if let Err(failure) = self.api.post(&thread, &body, until) {
-            let mut reply = self.failed_on(at, &failure);
-            if matches!(reply.reason(), Reason::Error | Reason::Bound) && !failure.answered() {
-                reply.stopped.detail.push_str(RESEND);
-            }
-            return reply;
+        if let Err((failure, unsure)) = self.api.post(&thread, &body, until) {
+            let reply = self.failed_on(at, &failure);
+            // `refused` would say that nothing was done.
+            let reason = match reply.reason() {
+                Reason::Refused => Reason::Error,
+                reason => reason,
+            };
+            return if unsure && reason != Reason::Changed {
+                Reply::new(reason, reply.stopped.detail + RESEND)
+            } else {
+                reply
+            };
         }
         trace.push("sent", &id);
         let entry = &mut self.ledger.threads[at];

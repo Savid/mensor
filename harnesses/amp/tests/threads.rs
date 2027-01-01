@@ -197,6 +197,17 @@ fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears()
     assert_eq!(reply["facts"]["thread"], "T-fake2", "{reply}");
     assert_eq!(fake.creates(), 2);
 
+    // A proxy's 408 does not say that nothing was started.
+    fake.fail("POST /threads", Trouble::Status(408, "no".into()));
+    assert_eq!(
+        reason(&start(&mut open(dir.path(), &fake, json!({})), "t")),
+        "error"
+    );
+    assert_eq!(
+        reason(&start(&mut open(dir.path(), &fake, json!({})), "t")),
+        "refused"
+    );
+
     // An answer that says nothing was started frees the key at once.
     let dir = session_dir();
     let mut amp = open(dir.path(), &fake, json!({}));
@@ -683,6 +694,21 @@ fn a_follow_up_sent_again_is_one_message() {
 }
 
 #[test]
+fn a_follow_up_that_may_have_arrived_is_never_called_refused() {
+    for last in [429, 503] {
+        let (fake, _dir, mut amp, thread) = begun();
+        fake.fail("POST /messages", Trouble::Lost);
+        for _ in 0..2 {
+            fake.fail("POST /messages", Trouble::Status(last, "busy".into()));
+        }
+        let reply = send(&mut amp, &thread, "more");
+        assert_eq!(reason(&reply), "error", "{reply}");
+        let detail = reply["stopped"]["detail"].as_str().unwrap();
+        assert!(detail.contains("may have arrived"), "{detail}");
+    }
+}
+
+#[test]
 fn a_follow_up_whose_ledger_was_not_saved_is_one_message_when_sent_again() {
     use std::os::unix::fs::PermissionsExt;
     let (fake, dir, mut amp, t) = begun();
@@ -1122,6 +1148,17 @@ fn a_halt_stops_the_thread_named_though_what_works_is_never_answered() {
     let reply = halt_briefly(&mut amp, &root);
     assert_eq!(interrupts(&fake), [root.as_str()], "{reply}");
     assert_eq!(reason(&reply), "changed", "{reply}");
+}
+
+#[test]
+fn an_interrupt_that_was_never_sent_is_not_said_to_have_been() {
+    let (mut fake, dir, _, root) = begun();
+    // Nothing listens there.
+    fake.url = "http://127.0.0.1:1/api/v2".into();
+    let reply = halt_briefly(&mut open(dir.path(), &fake, policy()), &root);
+    assert_eq!(reply["facts"]["interrupted"], json!([]), "{reply}");
+    let why = reply["facts"]["working"][&root].as_str().unwrap();
+    assert!(why.starts_with("not interrupted"), "{why}");
 }
 
 #[test]

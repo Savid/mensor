@@ -210,12 +210,10 @@ impl Halt {
             let sent = api.interrupt(&id, until.min(Instant::now() + pace.interrupt));
             let why = match &sent {
                 Ok(()) => "interrupted, and not seen idle since".to_owned(),
-                Err(failure) if failure.answered() => {
-                    format!("not interrupted: {}", failure.describe())
-                }
-                Err(failure) => format!("perhaps interrupted: {}", failure.describe()),
+                Err((failure, true)) => format!("perhaps interrupted: {}", failure.describe()),
+                Err((failure, false)) => format!("not interrupted: {}", failure.describe()),
             };
-            if !sent.is_err_and(|failure| failure.answered()) {
+            if !matches!(sent, Err((_, false))) {
                 self.interrupted.insert(id.clone(), at);
             }
             self.working.insert(id, why);

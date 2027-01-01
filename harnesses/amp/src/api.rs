@@ -51,11 +51,6 @@ impl Failure {
         }
     }
 
-    /// Whether Amp answered, and so did nothing. It gives a 503 when it could not check the rate limit.
-    pub fn answered(&self) -> bool {
-        matches!(self, Failure::Status(..=499 | 503, _))
-    }
-
     /// One line for the caller.
     pub fn describe(&self) -> String {
         match self {
@@ -167,6 +162,9 @@ pub(crate) struct Page<T> {
     pub event: Option<u64>,
 }
 
+/// Why what was to change something got no answer, and whether it may have been done all the same.
+type Unsure = (Failure, bool);
+
 /// Amp's API at one base URL, asked with one key, through `curl`.
 pub struct Api {
     origin: String,
@@ -205,33 +203,32 @@ impl Api {
     }
 
     /// `POST /threads`, never sent twice: the API has no idempotency key for it.
-    pub fn create(&self, body: &Value, until: Instant) -> Result<Created, Failure> {
-        let answer = self.call("POST", "/threads", Some(body), until, 0)?;
+    pub fn create(&self, body: &Value, until: Instant) -> Result<Created, Unsure> {
+        let answer = self.send("POST", "/threads", Some(body), until, 0)?;
         let thread = &answer["thread"];
         let text = |name: &str| thread[name].as_str().map(str::to_owned);
-        match (text("id"), text("url")) {
-            (Some(id), Some(url)) => Ok(Created {
-                id,
-                url,
-                model: text("model"),
-            }),
-            _ => Err(Failure::Unreached(
-                "the thread created has no id or url".to_owned(),
-            )),
-        }
+        let (Some(id), Some(url)) = (text("id"), text("url")) else {
+            let why = "the thread created has no id or url".to_owned();
+            return Err((Failure::Unreached(why), true));
+        };
+        Ok(Created {
+            id,
+            url,
+            model: text("model"),
+        })
     }
 
     /// `POST /threads/{id}/messages`: a follow-up, under the idempotency key in `body`.
-    pub fn post(&self, thread: &str, body: &Value, until: Instant) -> Result<(), Failure> {
+    pub fn post(&self, thread: &str, body: &Value, until: Instant) -> Result<(), Unsure> {
         let path = format!("/threads/{thread}/messages");
-        self.call("POST", &path, Some(body), until, RETRIES)
+        self.send("POST", &path, Some(body), until, RETRIES)
             .map(drop)
     }
 
     /// Interrupt only the current turn. A retry after a lost response could stop the next turn.
-    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Failure> {
+    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Unsure> {
         let path = format!("/threads/{thread}/interrupt");
-        self.call("POST", &path, None, until, 0).map(drop)
+        self.send("POST", &path, None, until, 0).map(drop)
     }
 
     /// Archives a thread, by `PATCH /experimental/threads/{id}`: that stops its agent, and its schedules wake it no more.
@@ -425,21 +422,33 @@ impl Api {
         until: Instant,
         retries: u32,
     ) -> Result<Value, Failure> {
-        let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
-        let (code, body) = curl
-            .ask(method, path, body, until, retries, RETRY_DELAY)
-            .0?;
-        let answer =
-            serde_json::from_slice(&body).or_else(|_| serde_json::from_slice(&mended(&body)));
-        if (200..300).contains(&code) {
-            return match answer {
-                Err(_) if !body.is_empty() => {
-                    Err(Failure::Unreached("the answer is not JSON".to_owned()))
-                }
-                answer => Ok(answer.unwrap_or(Value::Null)),
-            };
+        self.send(method, path, body, until, retries)
+            .map_err(|(failure, _)| failure)
+    }
+
+    /// The same, and if it failed, whether it may have been carried out.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        until: Instant,
+        retries: u32,
+    ) -> Result<Value, Unsure> {
+        let curl = self.curl.as_ref().ok_or((Failure::NoKey, false))?;
+        let (answer, unsure) = curl.ask(method, path, body, until, retries, RETRY_DELAY);
+        let (code, body) = answer.map_err(|failure| (failure.into(), unsure))?;
+        if !(200..300).contains(&code) {
+            // Amp gives a 503 when it could not check the rate limit, and has done nothing. A try before may have.
+            return Err((refusal(code, &body), unsure && (code != 503 || retries > 0)));
         }
-        Err(refusal(code, &body))
+        match serde_json::from_slice(&body).or_else(|_| serde_json::from_slice(&mended(&body))) {
+            Err(_) if !body.is_empty() => {
+                let why = "the answer is not JSON".to_owned();
+                Err((Failure::Unreached(why), true))
+            }
+            answer => Ok(answer.unwrap_or(Value::Null)),
+        }
     }
 }
 
