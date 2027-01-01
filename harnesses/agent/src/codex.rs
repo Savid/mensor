@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agent::{About, Agent, Did, Event, Heard, Setting, Shown, Skip, Start};
+use crate::agent::{About, Agent, Call, Did, Does, Event, Heard, Setting, Shown, Skip, Start};
 use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
@@ -132,6 +132,23 @@ impl Agent for Codex {
         row.trim_start_matches(MARKS).trim_start()
     }
 
+    /// Among what came after the last message, which is above the row for the next.
+    fn error(&self, screen: &Screen) -> Option<String> {
+        let rows: Vec<_> = screen.text.lines().collect();
+        let last = rows.iter().rposition(|row| row.starts_with(MARKS))?;
+        let since = rows[..last].iter().rposition(|row| row.starts_with(MARKS));
+        let rows = &rows[since.unwrap_or(0)..last];
+        let at = rows.iter().rposition(|row| row.starts_with('■'))?;
+        let more = rows[at + 1..]
+            .iter()
+            .take_while(|row| !row.starts_with(['•', '─']));
+        let rows: Vec<_> = std::iter::once(&rows[at])
+            .chain(more)
+            .map(|row| row.trim())
+            .collect();
+        Some(rows.join("\n").trim_start_matches(['■', ' ']).to_owned())
+    }
+
     fn hear(&self, mut said: Value) -> Option<Heard> {
         let mut take = |name: &str| said.get_mut(name).map(Value::take).unwrap_or_default();
         let (mut input, result) = (take("tool_input"), take("tool_response"));
@@ -143,16 +160,19 @@ impl Agent for Codex {
             "SubagentStart" => Event::Starts,
             "PreToolUse" if let Some(asks) = asks(&tool, &input) => Event::Asks(asks),
             "PreToolUse" => {
+                let (does, subject) = does(&tool, &input);
                 let starts = is(&tool, "spawn_agent").then(|| start(&id, &input, &Value::Null));
                 if input["message"].as_str().is_some_and(encrypted) {
                     input["message"] = json!("(encrypted by Codex)");
                 }
-                Event::Step {
+                Event::Step(Call {
                     id,
+                    does,
+                    subject,
                     tool,
                     input,
                     starts,
-                }
+                })
             }
             "PostToolUse" => Event::Stepped {
                 did: did(&id, &tool, &input, &result),
@@ -246,6 +266,41 @@ fn options(text: &str) -> bool {
         Some(next || before)
     };
     options() == Some(true)
+}
+
+/// What a call of `tool` does, and to what.
+fn does(tool: &str, input: &Value) -> (Does, String) {
+    let command = input["command"].as_str().unwrap_or_default();
+    if let Some(name) = tool.strip_prefix("mcp__") {
+        let does = if tool == THREAD {
+            Does::Helper
+        } else {
+            Does::Tool
+        };
+        return (does, name.replacen("__", " ", 1));
+    }
+    if tool == "Bash" {
+        return (Does::Command, command.to_owned());
+    }
+    if tool == "apply_patch" {
+        let files = command.lines().filter_map(|line| {
+            let (what, file) = line.strip_prefix("*** ")?.split_once(": ")?;
+            ["Add File", "Update File", "Delete File", "Move to"]
+                .contains(&what)
+                .then_some(file)
+        });
+        return (Does::Change, files.collect::<Vec<_>>().join(", "));
+    }
+    let groups = ["collaboration", "multi_agent_v1"];
+    let own = groups.iter().find_map(|group| tool.strip_prefix(group));
+    if own.is_none() && tool != "spawn_agent" {
+        return (Does::Other, tool.to_owned());
+    }
+    let named = text(input, "task_name").or(text(input, "target"));
+    (
+        Does::Helper,
+        named.unwrap_or_else(|| own.unwrap_or(tool).to_owned()),
+    )
 }
 
 /// What a call of `tool` asks the user, if it does.

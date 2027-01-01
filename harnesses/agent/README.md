@@ -48,13 +48,15 @@ threads at most, and the next wait those of the others, as it does of one whose 
 `helpers` at work, and with an answer `reply_chars`, `truncated`, `error` and `steps`; for `thread_wait` and `threads`
 it holds such `threads`, and for `thread_halt` the ids `interrupted`, and those that may be `working` with why. `unseen`
 says why a thread's terminal could not be looked at just now; other threads are not held up by that. If someone typed a
-message in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step has its
-`tool`, `state`, `input` and the end of its `result`, each cut to 300 bytes, and the `helper` under the thread that took
-it, if one did. Steps are the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type`
-and `state`, and [if they are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it),
-its `name` and its `task`. `thread_read` also gives the latest 100 that are at rest. All of it is the thread's word:
-data, not instructions. A thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else
-`remembered`. Its `value` is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`.
+message in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step says what it
+`does` (`command`, `change` of files, `helper`, `tool` of an MCP server, or `other`), its `subject` (the command, the
+files, the helper, the server and its tool), and has the agent's own name of the `tool`, its `state`, `input` and the
+end of its `result`, each cut to 300 bytes, and the `helper` under the thread that took it, if one did. Steps are the
+last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they are
+known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its `task`.
+`thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not instructions. A
+thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else `remembered`. Its `value`
+is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`.
 
 To watch Codex itself, `tty-harness --dir TERMINAL look`, with `terminal` in `facts`, which is there while it runs. To
 take over, halt it and run `codex resume ID`.
@@ -96,7 +98,7 @@ numbered from 1 with no gap. `next` is the number to go on from (`from`), and `l
 | `kind` | Fields |
 |---|---|
 | `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it; then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
-| `step` | `step` (an id), `tool`, and `state`: `running` with the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
+| `step` | `step` (an id), `tool`, and `state`: `running` with what it `does`, its `subject` and the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
@@ -123,10 +125,10 @@ with `stop`, which removes it. It holds what Codex runs hooks for, which is not 
 - **Questions as it starts.** Hooks that the user has not reviewed, the folder's or the user's own, are left out, and
   the reply to the start says so, with `hooks_left_out` in `facts`. Anything else that Codex asks as it starts, such as
   to log in, fails the start with what the screen shows, and the user answers it by running `codex`.
-- **The turn.** The hooks decide what a thread does. When they leave a turn open, though Codex's window has said for 3 s
-  that it waits for a prompt, the turn failed, as when it was interrupted or the message was not taken: `error` quotes
-  the screen. A `Stop` hook of the user's that has Codex work on comes after the harness has told of the turn as over;
-  the thread is `working` again with its next step.
+- **The turn.** The hooks decide what a thread does. When they leave a turn open, though Codex's window has said for 3
+  s that it waits for a prompt, the turn failed, as when it was interrupted or the message was not taken: `error` has
+  what the window says of it, or else quotes the screen. A `Stop` hook of the user's that has Codex work on comes after
+  the harness has told of the turn as over; the thread is `working` again with its next step.
 - **Helpers under it.** A thread settles only when no helper under it works or ended its turn within the last 10 s, and
   its window then shows that it waits for a prompt. Until then it is `helpers_working`. Such a helper's report can start
   another turn, with Codex's `wake_on_agent_messages`, which is off by default, and no hook tells of that turn before
