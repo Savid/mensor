@@ -13,6 +13,17 @@ if argv == ["--version"]:
     sys.exit(print("codex-cli " + os.environ.get("FAKE_VERSION", "0.180.0")))
 if argv == ["login", "status"]:
     sys.exit("Not logged in" if os.environ.get("FAKE_LOGIN") == "none" else print("API key configured - sk-***x", file=sys.stderr))
+# Its models' efforts: one without the one it is given runs with medium, as Codex does, and says nothing.
+MODELS = {"gpt-x": ["low", "medium", "high"], "gpt-y": ["low", "medium"], "gpt-z": ["medium"]}
+if argv == ["debug", "models"]:
+    listed = json.dumps({"models": [
+        {"slug": slug, "description": f"The {slug}.", "priority": -at, "visibility": "hide" if slug == "gpt-z" else "list",
+         "default_reasoning_level": "medium", "supported_reasoning_levels": [{"effort": effort} for effort in efforts]}
+        for at, (slug, efforts) in enumerate([*MODELS.items()] + [(f"gpt-{n}", ["low"]) for n in range(int(os.environ.get("FAKE_MODELS", 0)))])]})
+    # A warning of no matter, in the middle.
+    os.write(1, listed[:9].encode())
+    os.write(2, b"warning\n")
+    sys.exit(print(listed[9:]))
 if "resume" in argv and not os.path.exists(argv[argv.index("resume") + 1]):
     sys.exit("ERROR: No saved session found with ID " + argv[argv.index("resume") + 1])
 settings = {}
@@ -23,6 +34,9 @@ for at, arg in enumerate(argv):
             into.update(value if isinstance(value, dict) else {key: value})
 assert {"--no-daemon", "--dangerously-bypass-approvals-and-sandbox"} <= set(argv)
 session = argv[argv.index("resume") + 1] if "resume" in argv else "0fake-" + str(os.getpid())
+model = next((arg[8:] for arg in argv if arg.startswith("--model=")), "gpt-x")
+effort = settings.get("model_reasoning_effort", "medium")
+effort = effort if effort in MODELS[model] else "medium"
 hooks, trusted = settings["hooks"], settings["hooks"]["state"]
 typed, turns = [], threading.Condition()
 MARK = "»" if os.environ.get("FAKE_EFFORT") == "ultra" else "›"
@@ -35,7 +49,7 @@ def write(text):
 
 
 def title(text):
-    write(f"\x1b]0;{text}\x07")
+    write(f"\x1b]0;{text} | {effort}\x07")
 
 
 def hook(event, label, until=None, **said):
@@ -46,7 +60,7 @@ def hook(event, label, until=None, **said):
     hash = "sha256:" + hashlib.sha256(known.encode()).hexdigest()
     if os.environ.get("FAKE_HOOKS") == "none" or trusted[f"/<session-flags>/config.toml:{label}:0:0"]["trusted_hash"] != hash:
         return
-    said = {"session_id": session, "turn_id": f"turn-{turn}", "cwd": os.getcwd(), "hook_event_name": event, **said}
+    said = {"session_id": session, "turn_id": f"turn-{turn}", "cwd": os.getcwd(), "hook_event_name": event, "model": model, **said}
     run = subprocess.Popen(entry["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         out, err = run.communicate(json.dumps(said).encode(), timeout=until or entry["timeout"])
@@ -83,7 +97,7 @@ def ask(questions, until=None, **who):
     if refused:
         assert refused["hookEventName"] == "PreToolUse" and refused["permissionDecision"] == "deny", refused
         return f"Tool call blocked by PreToolUse hook: {refused['permissionDecisionReason'].rstrip('.')}. Tool: request_user_input"
-    title("[ ! ] Action Required | Working")
+    title("[ ! ] Action Required")
     write("  Question 1/1 (1 unanswered)\n  › 1. red\n    2. blue\n")
     time.sleep(3600)
 
@@ -144,7 +158,7 @@ def agent(prompt):
         time.sleep(12)
         return "held"
     if word == "Window":
-        title("[ ! ] Action Required | Working")
+        title("[ ! ] Action Required")
         write("Sign in to the example server?\n")
         time.sleep(3600)
     return None

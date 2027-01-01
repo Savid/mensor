@@ -26,7 +26,7 @@ use harness_kit::reply::{Trace, cap};
 use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, caller};
 use serde_json::{Value, json};
 
-use agent::{AGENTS, About, Agent, NAMES, Options, Shown, Skip};
+use agent::{AGENTS, Agent, NAMES, Options, Shown, Skip};
 use helpers::Helper;
 use hooks::Desk;
 use list::{Kept, List};
@@ -48,6 +48,8 @@ const ANSWER_S_MAX: u64 = 86_400;
 /// How many things one question asks at most, and how many options a thread is given.
 const ASKED: usize = 20;
 const OPTIONS: usize = 20;
+/// How many models of an agent are told of at most.
+const MODELS: usize = 200;
 /// How much of an answer a reply holds unless told, and the most: of one of several, and of the one that is read.
 const REPLY_CHARS: u64 = 4000;
 const WAIT_MAX: u64 = 20_000;
@@ -119,7 +121,7 @@ the rights of the user: start one, follow it up, answer what it asks, wait for i
 
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread's id.", 1, 80);
-        let prompt = |name, about| Field::text(name, about, 1, 20_000).required();
+        let prompt = |name, about| Field::text(name, about, 1, 20_000);
         let agent = || Field::choice("agent", "The agent that works.", &NAMES).required();
         let chars = |most| {
             Field::int(
@@ -130,8 +132,8 @@ the rights of the user: start one, follow it up, answer what it asks, wait for i
             )
         };
         vec![
-            Spec::new("agents", "List the agents a thread can be of: what each needs, the options it takes, and the kinds of question that \
-`thread_answer` answers."),
+            Spec::new("agents", "List the agents a thread can be of: what each needs, the options it takes, the models there are for it here with the \
+efforts of each, as its program lists them, and the kinds of question that `thread_answer` answers."),
             Spec::new(
                 "agent_check",
                 "Say whether an agent's program is here and new enough, and whether it says that it is logged in, which not every model needs. Only a thread shows that it works.",
@@ -144,18 +146,19 @@ the rights of the user: start one, follow it up, answer what it asks, wait for i
 answers at once with the thread; then `thread_wait` for it.",
             )
             .field(agent())
-            .field(prompt("prompt", "The task, whole: the agent sees this and the folder, and nothing of this conversation."))
+            .field(prompt("prompt", "The task, whole: the agent sees this and the folder, and nothing of this conversation.").required())
             .field(Field::line("folder", "The folder to work in, as an absolute path.", 1, 1000).required())
-            .field(Field::texts("options", "Options of that agent, each as NAME=VALUE, such as effort=low: `agents` lists them. What is not given is as the \
-user has set it.", OPTIONS, (1, 200)))
+            .field(options())
             .operand("prompt"),
             Spec::new(
                 "thread_send",
                 "Send a thread a follow-up. If it is working, the message goes into the running turn. One that was halted, or that \
-ended with the session before it was opened again, goes on with all it knew. Then `thread_wait` for its answer.",
+ended with the session before it was opened again, goes on with all it knew. Then `thread_wait` for its answer. With `options`, such as another model, it goes on with those from its \
+next turn on, and keeps its id and all it knows. They can be given without `text`, at any time: a turn at work is not cut short.",
             )
             .field(thread().required())
             .field(prompt("text", "The follow-up."))
+            .field(options())
             .operand("text"),
             Spec::new(
                 "thread_wait",
@@ -295,7 +298,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
             "threads" => self.list(),
             "thread_halt" => self.halt(args),
             "thread_send" => match named() {
-                Ok(at) => self.send(at, args.text("text").unwrap_or_default()),
+                Ok(at) => self.send(at, args),
                 Err(why) => Reply::refused(why),
             },
             "thread_read" => match named() {
@@ -349,7 +352,8 @@ impl Agents {
             Ok(agent) => agent,
             Err(why) => return Reply::refused(why),
         };
-        let options = match agent.about().options(&args.texts("options")) {
+        let options = (agent.about()).options(Options::new(), &args.texts("options"));
+        let options = match options {
             Ok(options) => options,
             Err(why) => return Reply::refused(why),
         };
@@ -385,11 +389,7 @@ impl Agents {
         };
         match run {
             Ok(skipped) => {
-                let kept = self.keep(at);
-                let mut trace = Trace::new();
-                if let Err(why) = kept {
-                    trace.push("unlisted", &why);
-                }
+                let trace = self.keep(at);
                 self.told(at, "started", skipped).trace(trace)
             }
             Err(why) => {
@@ -403,9 +403,8 @@ impl Agents {
         }
     }
 
-    /// Has the thread at `at` outlive the daemon. It works all the same if that fails, and the next that is started writes it
-    /// too.
-    fn keep(&mut self, at: usize) -> Result<(), String> {
+    /// Has the thread at `at` outlive the daemon, with its options. It works all the same if that fails, which the trace says.
+    fn keep(&mut self, at: usize) -> Trace {
         let (kept, working) = {
             let threads = self.desk.threads();
             let thread = &threads[at];
@@ -421,7 +420,11 @@ impl Agents {
             let working = threads.iter().filter(|thread| !thread.settled());
             (kept, working.map(|thread| thread.id.clone()).collect())
         };
-        self.list.add(&self.dir, kept, &working)
+        let mut trace = Trace::new();
+        if let Err(why) = self.list.keep(&self.dir, kept, &working) {
+            trace.push("unlisted", &why);
+        }
+        trace
     }
 
     /// What the program of the agent of that `name` says of itself.
@@ -446,48 +449,110 @@ impl Agents {
         .facts(&facts)
     }
 
-    fn send(&mut self, at: usize, text: &str) -> Reply {
-        let agent = self.desk.threads()[at].agent;
+    fn send(&mut self, at: usize, args: &Args) -> Reply {
+        let (agent, mut options) = {
+            let thread = &self.desk.threads()[at];
+            (thread.agent, thread.options.clone())
+        };
         let name = agent.about().name;
         // One of an earlier daemon's, which had another policy.
         if !self.allowed.contains(&name) {
             return Reply::refused(format!("this session's policy allows no agent {name:?}"));
         }
-        let entry = match entry(agent, text) {
+        let text = args.text("text");
+        let entry = match text.map(|text| entry(agent, text)).transpose() {
             Ok(entry) => entry,
             Err(why) => return Reply::refused(why),
         };
+        let given = args.texts("options");
+        if !given.is_empty() {
+            options = match agent.about().options(options, &given) {
+                Ok(options) => options,
+                Err(why) => return Reply::refused(why),
+            };
+        } else if entry.is_none() {
+            return Reply::refused("give `text`, `options` or both");
+        }
         // Its agent may have ended meanwhile.
         if let Err(why) = self.watch(at) {
             return Reply::error(why);
         }
-        let terminal = {
-            let thread = &self.desk.threads()[at];
-            if let Some(open) = thread.questions.open.first() {
-                return Reply::refused(format!(
-                    "it asks something first: `thread_answer` {}",
-                    open.id
-                ));
-            }
-            thread.terminal.clone()
-        };
-        let Some(terminal) = terminal else {
-            return match self.run(at, &entry) {
-                Ok(skipped) => self.told(at, "goes on", skipped),
-                Err(why) => Reply::error(why),
-            };
-        };
-        match self.say(at, &terminal, &entry) {
-            Ok(true) => self.told(at, "has the message", None),
-            Ok(false) => Reply::new(
-                Reason::Changed,
-                format!(
-                    "the message was typed, and {} has not taken it yet: `thread_wait` tells",
-                    agent.about().title
-                ),
-            ),
-            Err(why) => Reply::error(why),
+        if let (Some(_), Some(open)) = (&entry, self.desk.threads()[at].questions.open.first()) {
+            return Reply::refused(format!(
+                "it asks something first: `thread_answer` {}",
+                open.id
+            ));
         }
+        let mut trace = Trace::new();
+        if !given.is_empty() {
+            self.desk.threads()[at].options = options;
+            trace = self.keep(at);
+        }
+        let Some(entry) = entry else {
+            let thread = &self.desk.threads()[at];
+            return Reply::new(Reason::Done, "")
+                .view(format!(
+                    "{} has these options from its next turn on",
+                    thread.id
+                ))
+                .facts(&facts(thread, self.clock))
+                .trace(trace);
+        };
+        self.pass(at, &entry).trace(trace)
+    }
+
+    /// Gives the thread at `at` the message in `entry`.
+    fn pass(&mut self, at: usize, entry: &str) -> Reply {
+        let why = match self.hand(at, entry) {
+            Ok(reply) => return reply,
+            Err(why) => why,
+        };
+        let thread = &self.desk.threads()[at];
+        Reply::error(if thread.options == thread.given {
+            why
+        } else {
+            format!("{why}\nThe new options count from its next turn all the same")
+        })
+    }
+
+    fn hand(&mut self, at: usize, entry: &str) -> Result<Reply, String> {
+        let Some(terminal) = self.changes(at)? else {
+            let skipped = self.run(at, entry)?;
+            return Ok(self.told(at, "goes on", skipped));
+        };
+        if self.say(at, &terminal, entry)? {
+            return Ok(self.told(at, "has the message", None));
+        }
+        Ok(Reply::new(
+            Reason::Changed,
+            format!(
+                "the message was typed, and {} has not taken it yet: `thread_wait` tells",
+                self.desk.threads()[at].agent.about().title
+            ),
+        ))
+    }
+
+    /// The terminal of the thread at `at`, if its agent can go on there. One that is at rest and has other options now is
+    /// ended, to be started with them.
+    fn changes(&mut self, at: usize) -> Result<Option<Terminal>, String> {
+        let (agent, empty, terminal) = {
+            let thread = &self.desk.threads()[at];
+            if thread.options == thread.given || !thread.settled() {
+                return Ok(thread.terminal.clone());
+            }
+            let terminal = thread.terminal.clone();
+            (
+                thread.agent,
+                thread.empty.clone(),
+                terminal.filter(|_| !thread.draft),
+            )
+        };
+        // What its user typed there would be lost.
+        if let Some(terminal) = terminal {
+            terminal.untouched(agent, &empty)?;
+        }
+        self.end(at, None)?;
+        Ok(None)
     }
 
     /// Runs the agent of the thread at `at`, and gives it the prompt in `entry`: what it asked and went on without. If it
@@ -495,23 +560,34 @@ impl Agents {
     fn run(&mut self, at: usize, entry: &str) -> Result<Option<Skip>, String> {
         self.terminals += 1;
         let terminal = Terminal::new(terminal(&self.dir, self.terminals));
-        let (agent, folder, argv) = {
+        let (agent, folder, options, argv, ran) = {
             let mut threads = self.desk.threads();
             let thread = &mut threads[at];
             thread.terminal = Some(terminal.clone());
             thread.number = self.terminals;
+            let ran = std::mem::take(&mut thread.runs);
             let name = thread.agent.about().name;
             let hook = format!("{} {} {name}", self.hook, self.terminals);
             let argv = thread.agent.launch(thread, &hook, self.held);
-            (thread.agent, thread.folder.clone(), argv)
+            let options = thread.options.clone();
+            (thread.agent, thread.folder.clone(), options, argv, ran)
         };
-        let run = open(agent, &terminal, &folder, &argv).and_then(|(empty, skipped)| {
-            self.desk.threads()[at].empty = empty;
-            let taken = self.say(at, &terminal, entry)?;
-            Ok(taken.then_some(skipped))
-        });
+        let effort = options.get("effort");
+        let run =
+            open(agent, &terminal, &folder, &argv, effort).and_then(|(empty, runs, skipped)| {
+                {
+                    let thread = &mut self.desk.threads()[at];
+                    thread.empty = empty;
+                    thread.runs.extend(runs.map(|effort| ("effort", effort)));
+                }
+                let taken = self.say(at, &terminal, entry)?;
+                Ok(taken.then_some(skipped))
+            });
         let why = match run {
-            Ok(Some(skipped)) => return Ok(skipped),
+            Ok(Some(skipped)) => {
+                self.desk.threads()[at].given = options;
+                return Ok(skipped);
+            }
             Ok(None) => format!(
                 "{} ran none of this harness's hooks within {} s, so it cannot be followed; this harness needs {}",
                 agent.about().title,
@@ -520,10 +596,22 @@ impl Agents {
             ),
             Err(why) => why,
         };
-        Err(match self.end(at, None) {
+        let mut why = match self.end(at, None) {
             Ok(_) => format!("{why}; it was ended"),
             Err(still) => format!("{why}; and it could not be ended: {still}"),
-        })
+        };
+        let changed = {
+            let thread = &mut self.desk.threads()[at];
+            thread.runs = ran;
+            let given = thread.given.clone();
+            std::mem::replace(&mut thread.options, given) != thread.given
+        };
+        if changed {
+            // Written or not, they go with the next that is.
+            let _ = self.keep(at);
+            why += ", and the thread has the options from before again";
+        }
+        Err(why)
     }
 
     /// Types `entry` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
@@ -533,7 +621,7 @@ impl Agents {
         }
         let (agent, empty, mut draft) = {
             let thread = &mut self.desk.threads()[at];
-            thread.typed = true;
+            thread.sends(entry);
             (thread.agent, thread.empty.clone(), thread.draft)
         };
         let said = terminal.say(agent, entry, &empty, &mut draft);
@@ -541,6 +629,9 @@ impl Agents {
             let thread = &mut self.desk.threads()[at];
             thread.draft = draft;
             thread.typed &= said.is_ok();
+            if said.is_err() && !draft {
+                thread.unsent();
+            }
         }
         said?;
         let until = Instant::now() + TAKE;
@@ -626,7 +717,17 @@ impl Agents {
             // Those that end the wait.
             let mut stops = BTreeSet::new();
             if Instant::now() >= look {
-                for &at in &among {
+                // One that could not be looked at takes long, and would hide the others from short waits.
+                let mut order: Vec<_> = {
+                    let threads = self.desk.threads();
+                    let hangs = |&at: &usize| (threads[at].unseen.is_some(), threads[at].tried, at);
+                    among.iter().map(hangs).collect()
+                };
+                order.sort_unstable();
+                for (hangs, _, at) in order {
+                    if hangs && among.iter().any(|&at| self.desk.threads()[at].tells()) {
+                        break;
+                    }
                     // One that cannot be looked at says so, and may still tell of its end by its hooks.
                     let _ = self.watch(at);
                     if Instant::now() >= until {
@@ -635,12 +736,9 @@ impl Agents {
                 }
                 look = Instant::now() + WATCH;
             }
-            for &at in &among {
-                let thread = &self.desk.threads()[at];
-                let asks = !thread.questions.open.is_empty();
-                if asks || thread.window.is_some() || thread.settled() {
-                    stops.insert(at);
-                }
+            {
+                let threads = self.desk.threads();
+                stops.extend(among.iter().filter(|&&at| threads[at].tells()));
             }
             if !stops.is_empty() || Instant::now() >= until {
                 return self.answer(&among, &stops, args);
@@ -755,7 +853,9 @@ impl Agents {
     /// Looks at the terminal of the thread at `at` for what no hook tells.
     fn watch(&mut self, at: usize) -> Result<(), String> {
         let seen = self.look(at);
-        self.desk.threads()[at].unseen = seen.as_ref().err().cloned();
+        let thread = &mut self.desk.threads()[at];
+        thread.unseen = seen.as_ref().err().cloned();
+        thread.tried = Instant::now();
         seen
     }
 
@@ -840,9 +940,24 @@ may go on. `thread_send` has a thread go on";
 
     /// The agents that may work.
     fn agents(&self) -> Reply {
-        let all = AGENTS.iter().map(|agent| agent.about());
-        let may = all.filter(|about| self.allowed.contains(&about.name));
-        let may: Vec<_> = may.map(About::facts).collect();
+        let may = (AGENTS.iter()).filter(|agent| self.allowed.contains(&agent.about().name));
+        let may = may.map(|agent| {
+            let about = agent.about();
+            let mut facts = about.facts();
+            match check::models(*agent) {
+                Ok(mut models) => {
+                    if models.len() > MODELS {
+                        facts["models_left_out"] = json!(models.len() - MODELS);
+                        models.truncate(MODELS);
+                    }
+                    facts["models"] = json!(models);
+                    facts["models_are"] = json!(about.listed);
+                }
+                Err(why) => facts["no_models"] = json!(why),
+            }
+            facts
+        });
+        let may: Vec<_> = may.collect();
         let lines: Vec<_> = may.iter().map(Value::to_string).collect();
         Reply::new(Reason::Done, "")
             .view(lines.join("\n"))
@@ -879,17 +994,34 @@ may go on. `thread_send` has a thread go on";
         let threads = self.desk.threads();
         let thread = &threads[at];
         let mut facts = facts(thread, self.clock);
+        if let Some(entry) = thread.taken {
+            facts["entry"] = json!(entry);
+        }
         let mut view = format!(
             "thread {} {what}: {}\nIt works on its own; `thread_wait` for its answer.",
             thread.id,
             thread.folder.display()
         );
+        if thread.options != thread.given {
+            view +=
+                "\nThis turn goes on with the options it had; the new ones count from the next.";
+        }
         if let Some(skip) = skipped {
             facts[skip.fact] = json!(true);
             let _ = write!(view, "\n{}", skip.why);
         }
         Reply::new(Reason::Done, "").view(view).facts(&facts)
     }
+}
+
+fn options() -> Field {
+    Field::texts(
+        "options",
+        "Options of that agent, each as NAME=VALUE, such as effort=low: `agents` lists them. What is not given is as the \
+user has set it, and so is one given with no value, as effort=.",
+        OPTIONS,
+        (1, 200),
+    )
 }
 
 /// Why a reply on `thread` is `changed`, if it is.
@@ -982,18 +1114,19 @@ fn terminal(dir: &Path, number: usize) -> PathBuf {
     dir.join(TERMINALS).join(number.to_string())
 }
 
-/// Starts `agent` in `terminal`, and waits until it waits for a prompt: its row for messages, which is empty then, and what it
-/// asked and went on without.
+/// Starts `agent` in `terminal`, and waits until it waits for a prompt, with the `effort` that was chosen: its row for
+/// messages, which is empty then, the effort that it says, and what it asked and went on without.
 fn open(
     agent: &dyn Agent,
     terminal: &Terminal,
     folder: &Path,
     argv: &[String],
-) -> Result<(String, Option<Skip>), String> {
+    effort: Option<&String>,
+) -> Result<(String, Option<String>, Option<Skip>), String> {
     let name = agent.about().title;
     terminal.start(folder, argv)?;
     let until = Instant::now() + START;
-    let mut skipped = None;
+    let (mut skipped, mut other) = (None, None);
     loop {
         let screen = match terminal.look() {
             Ok(screen) => screen,
@@ -1005,8 +1138,23 @@ fn open(
             return Err(format!("{name} ended as it started:\n{}", screen.end()));
         }
         let row = agent.row(&screen);
+        let runs = agent.effort(&screen);
         match agent.screen(&screen, false) {
-            Shown::Ready if !row.is_empty() => return Ok((row.to_owned(), skipped)),
+            // It may take another than the one it was given without a word.
+            Shown::Ready
+                if effort
+                    .zip(runs.as_ref())
+                    .is_some_and(|(one, runs)| one != runs) =>
+            {
+                if other.get_or_insert_with(Instant::now).elapsed() >= WATCH {
+                    return Err(format!(
+                        "{name} runs with the effort {}, not with {}: `agents` lists those that each model takes, and `effort=` with nothing is the user's own",
+                        runs.unwrap_or_default(),
+                        effort.map_or("", String::as_str)
+                    ));
+                }
+            }
+            Shown::Ready if !row.is_empty() => return Ok((row.to_owned(), runs, skipped)),
             Shown::Ready | Shown::Busy => {}
             Shown::Skips(skip) => {
                 terminal.press(skip.keys)?;
@@ -1084,6 +1232,7 @@ fn facts(thread: &Thread, clock: Clock) -> Value {
         "thread": thread.id,
         "agent": thread.agent.about().name,
         "options": thread.options,
+        "runs": thread.runs,
         "folder": thread.folder,
         "state": clock.state(thread),
         "settled": thread.settled(),
@@ -1117,7 +1266,7 @@ fn known(kept: &Kept) -> Result<(&'static dyn Agent, Options), String> {
     let agent = agent::named(name)
         .ok_or_else(|| format!("this version of the harness has no agent {name:?}"))?;
     let given: Vec<_> = kept.options.iter().map(String::as_str).collect();
-    let options = agent.about().options(&given);
+    let options = agent.about().options(Options::new(), &given);
     options
         .map(|options| (agent, options))
         .map_err(|why| format!("this version of the harness cannot go on with it: {why}"))

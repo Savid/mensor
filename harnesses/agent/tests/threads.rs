@@ -105,6 +105,15 @@ impl Session {
         )
     }
 
+    /// Gives the thread other options, and `text` if there is any.
+    fn change(&self, options: &[&str], text: Option<&str>) -> Value {
+        let mut request = json!({"thread": self.thread.get(), "options": options});
+        if let Some(text) = text {
+            request["text"] = json!(text);
+        }
+        self.ask("thread_send", request)
+    }
+
     fn read(&self) -> Value {
         self.ask(
             "thread_read",
@@ -414,6 +423,23 @@ fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
     }
 }
 
+/// Each of these waits is shorter than the look at the first thread takes.
+#[test]
+fn a_terminal_that_hangs_hides_no_question_from_short_waits() {
+    let s = Session::linked();
+    s.start("Run sleep 60");
+    s.start("Window");
+    let program = Path::new(BIN).with_file_name("tty-harness");
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *tty/1*request*) exec sleep 60;; esac\nexec '{}' \"$@\"\n",
+        program.display()
+    ));
+    let asked = Instant::now();
+    while reason(&s.wait_ms(1000)) != "changed" {
+        assert!(asked.elapsed() < Duration::from_secs(20));
+    }
+}
+
 /// The look at the first thread's terminal takes until after the second's turn, and after the caller's end.
 #[test]
 fn an_answer_whose_caller_has_gone_is_given_to_the_next() {
@@ -579,7 +605,12 @@ fn a_message_of_the_user_s_own_in_the_window_is_left_alone() {
     let sent = s.send("Echo two");
     assert!(detail(&sent).ends_with("begins: Echo mine"), "{sent}");
     type_there(" and more");
-    assert!(detail(&s.send("Echo two")).ends_with("begins: Echo mine and more"));
+    // Nor is it lost to a start with other options, which wait.
+    let sent = s.change(&["effort=high"], Some("Echo two"));
+    assert!(
+        detail(&sent).contains("begins: Echo mine and more\nThe new options count"),
+        "{sent}"
+    );
 }
 
 #[test]
@@ -953,14 +984,82 @@ fn an_agent_says_what_it_takes_and_nothing_else_is_passed_on() {
     let codex = &agents["facts"]["agents"][0];
     assert_eq!(codex["agent"], "codex", "{agents}");
     assert_eq!(codex["options"][1]["name"], "effort");
+    let model = |model: &str, efforts: &[&str]| json!({"model": model, "about": format!("The {model}."), "efforts": efforts, "effort": "medium"});
+    let listed = [
+        model("gpt-y", &["low", "medium"]),
+        model("gpt-x", &["low", "medium", "high"]),
+    ];
+    assert_eq!(codex["models"], json!(listed));
+    let many = Session::with(&[("FAKE_MODELS", "300")]).ask("agents", json!({}));
+    let many = &many["facts"]["agents"][0];
+    assert_eq!(many["models"].as_array().map(Vec::len), Some(200));
+    assert_eq!(many["models_left_out"], 102);
     let started = s.ask(
         "thread_start",
-        json!({"agent": "codex", "prompt": "Echo x", "folder": s.folder(), "options": ["effort=huge"]}),
+        json!({"agent": "codex", "prompt": "Echo x", "folder": s.folder(), "options": ["sandbox=none"]}),
     );
     assert_eq!(reason(&started), "refused", "{started}");
     let started = s.start("Echo x");
     let options = json!({"model": "gpt-x", "effort": "low"});
     assert_eq!(started["facts"]["options"], options);
+}
+
+#[test]
+fn other_options_count_from_a_thread_s_next_turn_on() {
+    let s = Session::new();
+    let started = s.start("Listen");
+    let low = json!({"model": "gpt-x", "effort": "low"});
+    assert_eq!(started["facts"]["runs"], low, "{started}");
+    let changed = s.change(&["model=gpt-y", "effort=medium"], None);
+    assert_eq!(reason(&changed), "done", "{changed}");
+    let medium = json!({"model": "gpt-y", "effort": "medium"});
+    let facts = |reply: &Value| {
+        (
+            reply["facts"]["options"].clone(),
+            reply["facts"]["runs"].clone(),
+        )
+    };
+    assert_eq!(facts(&changed), (medium.clone(), low.clone()));
+    // Into the turn at work, which is not cut short.
+    let sent = s.send("more");
+    assert!(view(&sent).contains("count from the next"), "{sent}");
+    assert!(view(&s.wait()).ends_with("heard: more"));
+    assert_eq!(facts(&s.read()), (medium.clone(), low));
+    let sent = s.send("Echo two");
+    assert_eq!(facts(&sent), (medium.clone(), medium.clone()), "{sent}");
+    assert_eq!(sent["facts"]["thread"], started["facts"]["thread"]);
+    assert!(view(&s.wait()).ends_with("Echo two"));
+    let list = std::fs::read(s.folder().join(".it's a session/threads.json")).unwrap();
+    let list: Value = serde_json::from_slice(&list).unwrap();
+    let options = json!(["effort=medium", "model=gpt-y"]);
+    assert_eq!(list["threads"][0]["options"], options);
+}
+
+/// Codex takes another effort without a word if its model has not the one it is given.
+#[test]
+fn an_effort_that_did_not_take_is_an_error_and_the_thread_goes_on_as_before() {
+    let s = Session::new();
+    s.start("Echo x");
+    s.wait();
+    let other = s.change(&["model=gpt-z", "effort=high"], Some("Echo two"));
+    assert_eq!(reason(&other), "error", "{other}");
+    assert!(detail(&other).contains("runs with the effort medium, not with high"));
+    assert_eq!(
+        s.read()["facts"]["runs"],
+        json!({"model": "gpt-x", "effort": "low"})
+    );
+    assert_eq!(s.send("Echo two")["facts"]["options"]["effort"], "low");
+}
+
+#[test]
+fn a_message_that_was_taken_is_told_by_its_number_in_the_record() {
+    let s = Session::new();
+    s.start("Listen");
+    let sent = s.send("two\nlines");
+    let entries = s.record(20_000);
+    let its = |entry: &&Value| entry["n"] == sent["facts"]["entry"];
+    let entry = entries.iter().find(its).expect("its entry");
+    assert_eq!(entry["prompt"].as_str().map(str::trim), Some("two\nlines"));
 }
 
 /// A model of another provider may need no login, so only the version decides.
