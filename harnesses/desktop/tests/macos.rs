@@ -88,6 +88,14 @@ fn assert_detail(reply: &Value, text: &str) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn what_only_a_mac_can_do_is_refused_elsewhere() {
+    let policy = json!({"backend":"wayland","system_windows":true});
+    let reply = Mac::new().request(&policy, "status");
+    assert_detail(&reply, "system_windows is for the macos backend only");
+}
+
+#[test]
 fn the_helper_gets_only_policy_then_requests_with_lease_freshness() {
     let mac = Mac::new();
     mac.helper(

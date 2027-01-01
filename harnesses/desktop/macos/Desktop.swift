@@ -366,12 +366,12 @@ final class Desktop {
         }
         do {
             let initial = inspect || action ? try surface() : nil
-            if let panel = initial?.panel, !system { return await guarded(panel) }
+            if let panel = initial?.guarding { return await guarded(panel) }
             let prior = action && !inspect ? initial.map(view) : nil
             let oldFrame = prior == nil ? nil : frame
             var answer = try await perform(cmd, args)
             if initial != nil, let latest = try? surface() {
-                if let panel = latest.panel, !system { return await guarded(panel, after: answer) }
+                if let panel = latest.guarding { return await guarded(panel, after: answer) }
                 if system, var facts = answer["facts"] as? Object {
                     facts["system_panel"] = latest.panel?.owner
                     if latest.panel?.personal == true || settingsWantPassword { facts["human_action_required"] = true }

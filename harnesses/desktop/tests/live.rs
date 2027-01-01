@@ -56,9 +56,9 @@ impl Harness {
     }
 
     fn run(&self, args: &[&str]) -> Value {
-        let out = self.command(args).stderr(Stdio::inherit()).output();
-        let out = out.unwrap();
-        let mut reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let out = self.command(args).output().unwrap();
+        let reply = serde_json::from_slice(&out.stdout);
+        let mut reply: Value = reply.unwrap_or_else(|_| panic!("{args:?}: {out:?}"));
         reply.as_object_mut().unwrap().remove("media");
         eprintln!("{args:?}: {reply}");
         reply
@@ -75,6 +75,14 @@ impl Harness {
             }
             assert!(began.elapsed() < Duration::from_secs(30), "no {text}");
         }
+    }
+
+    /// Presses the control whose row has `text`, once it stays as it was seen.
+    fn press(&self, text: &str) {
+        eventually(|| {
+            let row = self.row("look", text);
+            self.run(&["activate", id_of(&row)])["facts"]["sent"] == "activate"
+        });
     }
 
     /// Runs `command` on the newest picture until it is done: something on the screen may still move.
@@ -460,9 +468,7 @@ fn with_system_windows_it_works_what_macos_asks_and_its_settings(harness: &Harne
         let asks = harness.run(&["state"]);
         assert_eq!(asks["facts"]["human_action_required"], Value::Null);
         if id == "wants" {
-            let allow = harness.row("look", "\"Allow\" activate");
-            let pressed = harness.run(&["activate", id_of(&allow)]);
-            assert_eq!(pressed["code"], 0, "{}", pressed["stopped"]);
+            harness.press("\"Allow\" activate");
         } else {
             // `at [382,119] size [260,282]`, and the button is on the right at the bottom.
             let window = harness.row("state", &format!("{asker} \""));
@@ -489,8 +495,7 @@ fn with_system_windows_it_works_what_macos_asks_and_its_settings(harness: &Harne
     let page = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
     let opened = Command::new("/usr/bin/open").arg(page).status();
     assert!(opened.unwrap().success());
-    let switch = harness.row("look", "AXCheckBox \"\" activate");
-    harness.run(&["activate", id_of(&switch)]);
+    harness.press("AXCheckBox \"\" activate");
     eventually(|| harness.run(&["state"])["facts"]["human_action_required"] == true);
     let shown = harness.run(&["screenshot"]);
     let frame = shown["facts"]["frame"].as_str().unwrap();

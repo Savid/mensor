@@ -34,7 +34,8 @@ enum Own {
 
 // A click or key must not answer what macOS asks a person, nor change what macOS allows. SystemPanel
 // knows the usual prompts and stops everything. This also covers those it does not know, by whose
-// window the input would go to. With `system_windows` in the policy neither stops anything.
+// window the input would go to. With `system_windows` in the policy only the login and lock window
+// stops anything.
 struct Protected {
     let open: Bool
 

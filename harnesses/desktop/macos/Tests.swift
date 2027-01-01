@@ -164,6 +164,15 @@ struct Tests {
         let shown = try opened.checked()
         precondition(shown.count == 3 && opened.panel?.owner == "SecurityAgent" && opened.panel?.personal == true)
         precondition(!SystemPanel(owner: "com.apple.UserNotificationCenter").personal)
+        // A program without an ID or a name of its own goes by its window's.
+        let nameless = overlay.merging([kCGWindowOwnerName as String: "SecurityAgent"]) { _, name in name }
+        let panel = Desktop.decodeSurface([nameless, front], open: true) { $0 == 2 ? "" : "fixture" }.panel
+        precondition(panel?.owner == "SecurityAgent" && panel?.personal == true && SystemPanel(owner: "").personal)
+        // The login and lock window stops everything all the same, whatever else is there.
+        for rows in [[overlay, other, front], [other, overlay, front]] {
+            let locked = Desktop.decodeSurface(rows, open: true) { [2: "com.apple.loginwindow", 3: "SecurityAgent"][$0] ?? "fixture" }
+            precondition(locked.guarding?.owner == "com.apple.loginwindow" && (try? locked.checked()) == nil)
+        }
         precondition(Desktop(["system_windows": true]).protected.open && !Desktop([:]).protected.open)
         func refused(_ app: String?, _ program: String, regular: Bool) -> Bool {
             Protected.why(app: app, program: program, regular: regular) != nil

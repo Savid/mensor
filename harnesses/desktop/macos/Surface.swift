@@ -18,10 +18,14 @@ struct SystemPanel: Error {
         }
     }
 
-    /// Whether it may want a password or a finger, which only a person has.
+    /// Whether it is the login and lock window, which is a person's whatever the policy says.
+    var locks: Bool { owner.lowercased().hasSuffix("loginwindow") }
+
+    /// Whether it may want a password or a finger, which only a person has: all but those known not to.
     var personal: Bool {
         let name = owner.lowercased()
-        return ["loginwindow", "securityagent", "authorizationhost", "localauthentication"].contains { name.contains($0) }
+        return !["usernotificationcenter", "coreservicesuiagent", "coreservices.uiagent", "tccui", "universalaccessauthwarn"]
+            .contains { name.contains($0) }
     }
 }
 
@@ -55,9 +59,11 @@ struct Surface {
     /// Whether that stops nothing, and its window is one like any other.
     var open = false
     var menus: [CGRect] = []
+    /// What stops everything.
+    var guarding: SystemPanel? { panel.flatMap { open && !$0.locks ? nil : $0 } }
 
     func checked() throws -> [Window] {
-        if let panel, !open { throw panel }
+        if let guarding { throw guarding }
         return windows
     }
 }
@@ -107,8 +113,9 @@ extension Desktop {
             let name = row[kCGWindowOwnerName as String] as? String ?? ""
             let app = identify(pid)
             let owner = app ?? name
-            let asks = SystemPanel.protected(owner) || SystemPanel.protected(name)
-            if asks, result.panel?.personal != true { result.panel = SystemPanel(owner: owner) }
+            let panel = [owner, name].first(where: SystemPanel.protected).map(SystemPanel.init)
+            // The one that most needs a person is told of.
+            if let panel, panel.locks || result.panel?.personal != true { result.panel = panel }
             guard let layer = row[kCGWindowLayer as String] as? Int,
                   let number = row[kCGWindowNumber as String] as? UInt32,
                   let bounds = row[kCGWindowBounds as String] as? NSDictionary,
@@ -116,7 +123,7 @@ extension Desktop {
             result.stack.append(.init(pid: pid, number: number, level: layer, bounds: rect))
             if layer == CGWindowLevelForKey(.popUpMenuWindow) { result.menus.append(rect) }
             // These are above the others, and in front while they ask.
-            guard layer == 0 || open && asks, let app else { continue }
+            guard layer == 0 || open && panel != nil, let app else { continue }
             let title = row[kCGWindowName as String] as? String ?? ""
             result.windows.append(Window(pid: pid, number: number, app: app,
                                          title: String(title.prefix(256)), rect: rect))
