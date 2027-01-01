@@ -121,7 +121,11 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "<input aria-label=\"Code\"><iframe aria-hidden=\"true\" src=\"/setting?{query}\"></iframe>\
              <x-plain tabindex=\"0\" role=\"button\" aria-label=\"Plain\">Plain</x-plain>\
              <iframe id=\"stuck\" src=\"http://localhost:{port}/spins\"></iframe>\
-             <button onclick=\"stuck.focus()\">Into it</button>"
+             <button onclick=\"stuck.focus()\">Into it</button>\
+             <div contenteditable>Sheet <x-kept></x-kept></div><script>\
+             const root = document.querySelector('x-kept').attachShadow({{mode: 'closed'}}); \
+             root.innerHTML = '<input aria-label=\"Kept\">'; \
+             root.firstChild.value = new URLSearchParams(location.search).get('pass')</script>"
         );
         return ok(page("Around", &around));
     }
@@ -1580,6 +1584,9 @@ fn a_key_is_refused_only_where_the_focus_is_in_a_secret_or_cannot_be_read() {
     }
     // Into the frame before it, which the snapshot does not tell of.
     h.ok("key", json!({"key": "Tab", "modifiers": ["shift"]}));
+    h.expect(Reason::Refused, "key", json!({"key": "Delete"}));
+    // Into a closed component in what can be edited itself.
+    h.ok("click", json!({"ref": ref_of(&page, "\"Kept\"")}));
     h.expect(Reason::Refused, "key", json!({"key": "Delete"}));
     h.ok("click", json!({"ref": ref_of(&page, "\"Into it\"")}));
     let told = h.expect(Reason::Refused, "key", json!({"key": "x"}));

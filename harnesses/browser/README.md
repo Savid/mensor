@@ -162,8 +162,11 @@ What is not covered:
 - A page is given the secret, so its scripts may send it anywhere.
 - A page may show it, in text and in a picture, in a way this does not know: backwards, in capitals its style sheet makes
   (`text-transform`), with something between its letters, split over several elements, in hexadecimal, as HTML (`&amp;`),
-  percent-encoded three times, or encoded in two of these ways, such as JSON in an address. A number past 16 million that
-  is not digits alone, such as one with a point, is told rounded by an input of numbers and by a slider.
+  percent-encoded three times, or encoded in two of these ways, such as JSON in an address. A number past 16 million is
+  told rounded by an input of numbers and by a slider, which is known only of digits alone: not of one with a point,
+  one that begins with a zero, or a very long one.
+- A page's own script may move the focus as a key goes down, into a field that holds a secret, or count a number that is one
+  up or down by a button: a part of it, or the next number, is then not known for one.
 - A picture may show it where its text is not read: in an image or a canvas, and, if the page keeps them from assistive
   tools, in a frame, in the text of a web component or in what the style sheet adds (`content`).
 - What is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a page stored may show in the next
