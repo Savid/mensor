@@ -22,7 +22,7 @@ const SCREEN: usize = 1500;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Terminal {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 /// What the terminal shows.
@@ -131,7 +131,7 @@ impl Terminal {
             if agent.screen(&screen, typed).asks() {
                 return Err(format!(
                     "{} asks its user something, to be answered in its window, so the message was not entered. It shows:\n{}",
-                    agent.about().name,
+                    agent.about().title,
                     screen.end()
                 ));
             }

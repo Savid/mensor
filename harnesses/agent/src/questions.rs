@@ -1,0 +1,190 @@
+//! What a thread or a helper under it asks. The hook that told of it is held until there is an answer, which it hands over.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+/// How long handing over an answer may take.
+const HAND: Duration = Duration::from_secs(1);
+
+/// One thing that is asked. Each may be answered in words of one's own.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Question {
+    pub(crate) kind: Kind,
+    pub(crate) text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) choices: Vec<Choice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    /// It has answers to choose from.
+    Choice,
+    Text,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Choice {
+    pub(crate) label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) about: String,
+}
+
+/// An answer to each thing that was asked, or why there is none.
+pub(crate) type Answer = Result<Vec<String>, String>;
+
+/// What was asked at once, and waits.
+#[derive(Debug)]
+pub(crate) struct Open {
+    pub(crate) id: String,
+    /// The helper that asks, if it is not the thread.
+    pub(crate) helper: Option<String>,
+    pub(crate) questions: Vec<Question>,
+    until: Instant,
+    /// The same in Unix time.
+    until_ms: u128,
+    /// The caller has been given it.
+    pub(crate) told: bool,
+    hook: Arc<UnixStream>,
+}
+
+impl Open {
+    pub(crate) fn facts(&self) -> Value {
+        let mut facts =
+            json!({"question": self.id, "until_ms": self.until_ms, "asks": self.questions});
+        if let Some(helper) = &self.helper {
+            facts["helper"] = json!(helper);
+        }
+        facts
+    }
+
+    /// Whether the hook has gone, and with it whoever asked.
+    fn gone(&self) -> bool {
+        let mut fds = [PollFd::new(&self.hook, PollFlags::IN)];
+        let news = poll(&mut fds, Some(&Timespec::default())).is_ok_and(|news| news > 0);
+        news && !matches!((&*self.hook).read(&mut [0; 64]), Ok(1..))
+    }
+
+    /// Gives the hook the answer: whether it took it.
+    fn hand(&self, answer: &Answer) -> bool {
+        let _ = self.hook.set_write_timeout(Some(HAND));
+        let handed = (&*self.hook).write_all(json!(answer).to_string().as_bytes());
+        // Whoever waits for news of it holds it too.
+        let _ = self.hook.shutdown(Shutdown::Both);
+        handed.is_ok()
+    }
+}
+
+/// What one thread and its helpers ask.
+#[derive(Debug)]
+pub(crate) struct Questions {
+    /// Those that wait, as they came.
+    pub(crate) open: Vec<Open>,
+    /// What became of the others.
+    past: BTreeMap<String, String>,
+    /// How long one waits at most.
+    most: Duration,
+}
+
+impl Questions {
+    pub(crate) fn new(most: Duration) -> Questions {
+        Questions {
+            open: Vec::new(),
+            past: BTreeMap::new(),
+            most,
+        }
+    }
+
+    /// Adds one that `hook` waits for, asked in the terminal `number`.
+    pub(crate) fn add(
+        &mut self,
+        number: usize,
+        helper: Option<&str>,
+        questions: Vec<Question>,
+        hook: UnixStream,
+        now: Instant,
+    ) -> &Open {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH);
+        let at = self.open.len();
+        self.open.push(Open {
+            id: format!("q{number}.{}", self.past.len() + at + 1),
+            helper: helper.map(str::to_owned),
+            questions,
+            until: now + self.most,
+            until_ms: (clock.unwrap_or_default() + self.most).as_millis(),
+            told: false,
+            hook: Arc::new(hook),
+        });
+        &self.open[at]
+    }
+
+    /// Whether `id` was asked here.
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.past.contains_key(id) || self.open.iter().any(|one| one.id == id)
+    }
+
+    /// Answers `id`, or says why that cannot be.
+    pub(crate) fn answer(&mut self, id: &str, answer: &Answer) -> Result<Open, String> {
+        let Some(at) = self.open.iter().position(|one| one.id == id) else {
+            let past = self
+                .past
+                .get(id)
+                .map_or("there is no such question", |why| why);
+            return Err(past.to_owned());
+        };
+        let asked = self.open[at].questions.len();
+        if let Ok(answers) = answer
+            && answers.len() != asked
+        {
+            return Err(format!(
+                "it asks {asked} things, and {} answers were given: one for each, in order",
+                answers.len()
+            ));
+        }
+        let one = self.open.remove(at);
+        let handed = one.hand(answer);
+        let past = if handed {
+            "it was answered already"
+        } else {
+            "it is not asked any more"
+        };
+        self.past.insert(id.to_owned(), past.to_owned());
+        handed.then_some(one).ok_or_else(|| past.to_owned())
+    }
+
+    /// Closes those that `which` picks with no answer, and says `why`. Their hooks wait on until they are dropped.
+    pub(crate) fn close(&mut self, which: impl Fn(&Open) -> bool, why: &str) -> Vec<Open> {
+        let closed: Vec<_> = self.open.extract_if(.., |one| which(one)).collect();
+        for one in &closed {
+            self.past.insert(one.id.clone(), why.to_owned());
+        }
+        closed
+    }
+
+    /// Closes those whose time is up `now`, and those that nobody asks any more: each with why.
+    pub(crate) fn lapse(&mut self, now: Instant) -> Vec<(Open, String)> {
+        let late = format!("nobody answered it within {} s", self.most.as_secs());
+        let gone = "it is not asked any more";
+        let late_ones = self.close(|one| now >= one.until, &late);
+        for one in &late_ones {
+            one.hand(&Err(late.clone()));
+        }
+        let gone_ones = self.close(Open::gone, gone);
+        let late_ones = late_ones.into_iter().map(|one| (one, late.clone()));
+        let gone_ones = gone_ones.into_iter().map(|one| (one, gone.to_owned()));
+        late_ones.chain(gone_ones).collect()
+    }
+
+    /// The hooks that wait, and until when.
+    pub(crate) fn held(&self) -> impl Iterator<Item = (Arc<UnixStream>, Instant)> {
+        (self.open.iter()).map(|one| (Arc::clone(&one.hook), one.until))
+    }
+}

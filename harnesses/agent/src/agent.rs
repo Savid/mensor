@@ -1,20 +1,33 @@
 //! What an agent is to the rest of the harness: a program that works in a terminal, and whose own hooks tell what it does.
 //! Whatever holds for one such program only is in its adapter.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::codex::{self, Codex};
+use crate::questions::{Answer, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
+
+/// Every agent, and its name in a request.
+pub(crate) const AGENTS: [&dyn Agent; 1] = [&Codex];
+pub(crate) const NAMES: [&str; 1] = [codex::ABOUT.name];
+
+/// The agent of that name.
+pub(crate) fn named(name: &str) -> Option<&'static dyn Agent> {
+    AGENTS.into_iter().find(|agent| agent.about().name == name)
+}
 
 /// An adapter: how one program is started, read, typed to and heard.
 pub(crate) trait Agent: Debug + Sync {
     fn about(&self) -> &'static About;
 
     /// The command line that begins `thread`, or goes on with it if it has an id. At its hooks it runs `hook`, a line for
-    /// the shell.
-    fn launch(&self, thread: &Thread, hook: &str) -> Vec<String>;
+    /// the shell, which is held for up to `held` if it asks something.
+    fn launch(&self, thread: &Thread, hook: &str, held: Duration) -> Vec<String>;
 
     /// What its window shows. Once a message is `typed` and not entered, that stands there too, whatever it looks like.
     fn screen(&self, screen: &Screen, typed: bool) -> Shown;
@@ -28,18 +41,82 @@ pub(crate) trait Agent: Debug + Sync {
     /// What a hook said; nothing if that does not matter.
     fn hear(&self, said: Value) -> Option<Heard>;
 
+    /// What the hook that `said` a question prints, to hand over the answer, or why there is none. Without an answer nothing
+    /// is approved.
+    fn deliver(&self, said: &Value, answer: &Answer) -> String;
+
     /// The whole name of the helper that the one named `caller`, or else the thread, calls `target` for short.
     fn helper_name(&self, caller: Option<&str>, target: &str) -> String;
 }
 
 #[derive(Debug)]
 pub(crate) struct About {
+    /// Its name in a request and in facts, and in a sentence.
     pub(crate) name: &'static str,
+    pub(crate) title: &'static str,
     /// The program, and from which version on it can be followed.
     pub(crate) needs: &'static str,
     /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
     pub(crate) clear: (&'static str, usize),
+    /// What can be chosen for a thread.
+    pub(crate) options: &'static [Setting],
+    /// The kinds of question that it asks by a hook, so that they can be answered.
+    pub(crate) asks: &'static [Kind],
 }
+
+/// Something that can be chosen for a thread, which is the user's own default if not given.
+#[derive(Debug)]
+pub(crate) struct Setting {
+    pub(crate) name: &'static str,
+    pub(crate) about: &'static str,
+    /// What it may be; any one line if empty.
+    pub(crate) values: &'static [&'static str],
+}
+
+impl About {
+    pub(crate) fn facts(&self) -> Value {
+        let options = self.options.iter().map(|option| {
+            let mut facts = json!({"name": option.name, "about": option.about});
+            if !option.values.is_empty() {
+                facts["values"] = json!(option.values);
+            }
+            facts
+        });
+        json!({
+            "agent": self.name,
+            "title": self.title,
+            "needs": self.needs,
+            "options": options.collect::<Vec<_>>(),
+            "asks": self.asks,
+        })
+    }
+
+    /// The options that `given` chooses, each as `NAME=VALUE`, or why one cannot be.
+    pub(crate) fn options(&self, given: &[&str]) -> Result<Options, String> {
+        let mut options = Options::new();
+        for one in given {
+            let (name, value) = one.split_once('=').unwrap_or((one, ""));
+            let Some(option) = self.options.iter().find(|option| option.name == name) else {
+                let names: Vec<_> = self.options.iter().map(|option| option.name).collect();
+                return Err(format!(
+                    "{one:?} is no option of {}: it has {}, each given as NAME=VALUE",
+                    self.title,
+                    names.join(", ")
+                ));
+            };
+            let any = option.values.is_empty() && !value.is_empty();
+            if !any && !option.values.contains(&value) {
+                let values = option.values.join(", ");
+                return Err(format!("{name} cannot be {value:?}: {values}"));
+            }
+            options.insert(option.name, value.to_owned());
+        }
+        Ok(options)
+    }
+}
+
+/// What was chosen for a thread, by name.
+pub(crate) type Options = BTreeMap<&'static str, String>;
 
 /// What an agent's window shows.
 #[derive(Debug)]
@@ -103,6 +180,8 @@ pub(crate) enum Event {
         result: Value,
         did: Option<Did>,
     },
+    /// It asks this, and its hook waits for the answer.
+    Asks(Vec<Question>),
     /// The turn is over, with this answer, which for a helper is a report to whoever started it if it `reports`.
     Over { reply: String, reports: bool },
 }
@@ -124,4 +203,27 @@ pub(crate) struct Start {
     pub(crate) task: Option<String>,
     /// The call may still start one once the turn it is of is over.
     pub(crate) outlasts: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_option_is_one_that_the_agent_has() {
+        let about = Codex.about();
+        for given in ["effort=huge", "model=", "sandbox=none", "effort"] {
+            assert!(about.options(&[given]).is_err(), "{given}");
+        }
+        let options = about.options(&["model=a=b", "effort=low"]).unwrap();
+        assert_eq!(options["model"], "a=b");
+        assert_eq!(options["effort"], "low");
+    }
+
+    #[test]
+    fn every_agent_has_a_name_of_its_own() {
+        for (agent, name) in AGENTS.into_iter().zip(NAMES) {
+            assert_eq!(named(name).unwrap().about().name, agent.about().name);
+        }
+    }
 }

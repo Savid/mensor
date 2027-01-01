@@ -1,9 +1,9 @@
 //! What an agent's hooks tell: the program that it runs at each of them, and the desk in the daemon that hears it. They only
-//! tell: the agent goes on whatever becomes of them.
+//! tell, and the agent goes on whatever becomes of them. But one that asks something is held until there is an answer.
 
 use std::ffi::OsString;
 use std::fs::Permissions;
-use std::io::{Read, Write};
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -15,6 +15,8 @@ use harness_kit::daemon::log;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 
+use crate::agent::{self, Event};
+use crate::questions::Answer;
 use crate::thread::Thread;
 
 /// How long a hook tries to tell, and the daemon to hear it.
@@ -22,27 +24,46 @@ const TELL: Duration = Duration::from_secs(1);
 /// How long until a hook is accepted again when one could not be.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
 /// The most a hook may say. Of more, a tool's answer is left out.
-const SAID_MAX: u64 = 16 * 1024 * 1024;
+const SAID_MAX: usize = 16 * 1024 * 1024;
 
-/// What an agent runs as a hook: hands on what it is given to the daemon at `socket`, after the `number` of the terminal
-/// that the agent runs in. It prints nothing and never fails, so that it has no say in what the agent does.
-pub fn tell(socket: Option<OsString>, number: Option<OsString>) {
-    let told = || -> std::io::Result<()> {
-        let mut said = Vec::new();
-        std::io::stdin().read_to_end(&mut said)?;
-        if said.len() as u64 > SAID_MAX {
-            // An agent may cut what a command wrote, but not what an MCP server answered. The step has ended all the same.
-            let mut less: Value = serde_json::from_slice(&said)?;
-            less["tool_response"] = json!("(too long to keep)");
-            said = serde_json::to_vec(&less)?;
-        }
+/// What an agent runs as a hook: hands on what it is given to the daemon at the socket `to`, with the number of the terminal
+/// that the agent runs in. Its name comes last. It prints nothing and never fails, so that it has no say in what the agent
+/// does. Only if the agent asks something, it waits, and prints the answer, or that there is none.
+pub fn tell(mut to: impl Iterator<Item = OsString>) {
+    let (socket, number, name) = (to.next(), to.next(), to.next());
+    let mut said = Vec::new();
+    if std::io::stdin().read_to_end(&mut said).is_err() {
+        return;
+    }
+    let Ok(mut whole) = serde_json::from_slice::<Value>(&said) else {
+        return;
+    };
+    if said.len() > SAID_MAX {
+        // An agent may cut what a command wrote, but not what an MCP server answered. The step has ended all the same.
+        whole["tool_response"] = json!("(too long to keep)");
+        said = whole.to_string().into_bytes();
+    }
+    let told = || -> std::io::Result<UnixStream> {
         let mut daemon = UnixStream::connect(socket.unwrap_or_default())?;
         daemon.set_write_timeout(Some(TELL))?;
-        daemon.write_all(number.unwrap_or_default().as_encoded_bytes())?;
-        daemon.write_all(b"\n")?;
-        daemon.write_all(&said)
+        let number = number.unwrap_or_default();
+        writeln!(daemon, "{} {}", number.display(), said.len())?;
+        daemon.write_all(&said)?;
+        Ok(daemon)
     };
-    let _ = told();
+    let told = told();
+    let agent = name.and_then(|name| agent::named(name.to_str()?));
+    let asks = |agent: &&dyn agent::Agent| {
+        let heard = agent.hear(whole.clone());
+        heard.is_some_and(|heard| matches!(heard.event, Event::Asks(_)))
+    };
+    if let Some(agent) = agent.filter(asks) {
+        let mut answer = Vec::new();
+        let _ = told.and_then(|mut daemon| daemon.read_to_end(&mut answer));
+        let gone = |_| Err("the harness is gone, so nobody can answer".to_owned());
+        let answer = serde_json::from_slice::<Answer>(&answer).unwrap_or_else(gone);
+        let _ = writeln!(std::io::stdout(), "{}", agent.deliver(&whole, &answer));
+    }
 }
 
 /// The session's threads, which the hooks keep up to date from a thread of their own.
@@ -64,15 +85,25 @@ impl Desk {
         let threads = Arc::<Mutex<Vec<Thread>>>::default();
         let heard = Arc::clone(&threads);
         std::thread::spawn(move || {
-            // One after the other, as they came: a step ends after it began.
             loop {
-                let hook = next(|| {
-                    // macOS hangs up on one that it has no file descriptor for, so one is seen to be free first.
-                    drop(listener.try_clone()?);
-                    Ok(listener.accept()?.0)
-                });
-                if let Some((number, said)) = said(&hook) {
-                    hear(number, said, &heard);
+                // One after the other, as they came: a step ends after it began.
+                if came(&listener, &heard) {
+                    let hook = next(|| {
+                        // macOS hangs up on one that it has no file descriptor for, so one is seen to be free first.
+                        drop(listener.try_clone()?);
+                        Ok(listener.accept()?.0)
+                    });
+                    if let Some((number, said)) = said(&hook) {
+                        hear(number, said, hook, &heard);
+                        let _ = (&bell).write(&[0]);
+                    }
+                }
+                let lapsed = |thread: &mut Thread| thread.lapse(Instant::now());
+                if lock(&heard)
+                    .iter_mut()
+                    .map(lapsed)
+                    .fold(false, |any, one| any | one)
+                {
                     let _ = (&bell).write(&[0]);
                 }
             }
@@ -130,19 +161,34 @@ impl Read for Until<'_> {
     }
 }
 
+/// Waits for a hook, until one that is held has gone or its time is up: whether one came.
+fn came(listener: &UnixListener, threads: &Mutex<Vec<Thread>>) -> bool {
+    let held: Vec<_> = (lock(threads).iter())
+        .flat_map(|thread| thread.questions.held())
+        .collect();
+    let mut fds = vec![PollFd::new(listener, PollFlags::IN)];
+    fds.extend((held.iter()).map(|(hook, _)| PollFd::new(hook, PollFlags::IN)));
+    let until = held.iter().map(|(_, until)| *until).min();
+    let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+    let left = left.and_then(|left| Timespec::try_from(left).ok());
+    let _ = poll(&mut fds, left.as_ref());
+    !fds[0].revents().is_empty()
+}
+
 /// The number of the terminal a hook speaks of, and what it says, whole; nothing if it is not JSON.
 fn said(hook: &UnixStream) -> Option<(usize, Value)> {
-    let mut said = String::new();
-    // The number and the end of its line come first.
-    (Until(hook, Instant::now() + TELL).take(SAID_MAX + 64))
-        .read_to_string(&mut said)
-        .ok()?;
-    let (number, said) = said.split_once('\n')?;
-    Some((number.parse().ok()?, serde_json::from_str(said).ok()?))
+    let mut hook = BufReader::new(Until(hook, Instant::now() + TELL));
+    let mut first = String::new();
+    (&mut hook).take(64).read_line(&mut first).ok()?;
+    let (number, bytes) = first.trim_end().split_once(' ')?;
+    let bytes = bytes.parse().ok().filter(|bytes| *bytes <= SAID_MAX)?;
+    let mut said = vec![0; bytes];
+    hook.read_exact(&mut said).ok()?;
+    Some((number.parse().ok()?, serde_json::from_slice(&said).ok()?))
 }
 
 /// Hands what a hook said to the thread whose agent runs in the terminal `number`.
-fn hear(number: usize, said: Value, threads: &Mutex<Vec<Thread>>) {
+fn hear(number: usize, said: Value, hook: UnixStream, threads: &Mutex<Vec<Thread>>) {
     let mut threads = lock(threads);
     let Some(thread) = (threads.iter_mut()).find(|t| t.number == number && t.terminal.is_some())
     else {
@@ -155,7 +201,7 @@ fn hear(number: usize, said: Value, threads: &Mutex<Vec<Thread>>) {
     if thread.id.is_empty() {
         thread.id.clone_from(&heard.session);
     }
-    thread.hear(heard);
+    thread.hear(heard, hook, Instant::now());
 }
 
 #[cfg(test)]
