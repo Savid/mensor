@@ -45,18 +45,23 @@ class CompositorTest(unittest.TestCase):
             self.assertEqual(self.proc.call_args.kwargs["timeout"], 8)
 
     def test_a_chord_releases_its_modifiers_and_an_unknown_key_is_refused(self):
-        self.dev.chord(["Control_L", "Shift_L", "v"])
+        self.dev.chord(["Control_L", "Shift_L", "v"], target=None, verify=Mock())
         args = self.proc.call_args.args[0]
         self.assertGreater(args.index("-m"), args.index("-k"))
         self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "-m"], ["ctrl", "shift"])
         # GTK 3 cannot find the last key of a keymap, which wtype makes of the keys it is given.
         self.assertGreater(args.index("-p"), args.index("-k"))
         # wtype cannot shift a letter it presses as a key.
-        self.dev.chord(["Shift_L", "g"])
+        self.dev.chord(["Shift_L", "g"], target=None, verify=Mock())
         self.assertEqual(self.proc.call_args.args[0], ("wtype", "-s", "12", "G", "-s", "12"))
         self.proc.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Unknown key 'Bogus'\n")
         with self.assertRaisesRegex(ValueError, "Bogus"):
-            self.dev.chord(["Bogus"])
+            self.dev.chord(["Bogus"], target=None, verify=Mock())
+
+    def test_a_chord_that_is_not_to_go_sends_nothing(self):
+        with self.assertRaisesRegex(ValueError, "moved"):
+            self.dev.chord(["a"], target=None, verify=Mock(side_effect=ValueError("moved")))
+        self.proc.assert_not_called()
 
     def test_the_pointer_spans_the_image_grim_made(self):
         self.proc.return_value.stdout = b"P6\n2961 1350\n255\n" + bytes(60)
@@ -68,7 +73,7 @@ class CompositorTest(unittest.TestCase):
 
     def test_expired_budget_cannot_start_a_process(self):
         with self.dev.budget(14.75), self.assertRaisesRegex(ValueError, "time budget"):
-            self.dev.chord(["Return"])
+            self.dev.chord(["Return"], target=None, verify=Mock())
         self.proc.assert_not_called()
 
     def test_hung_batch_withholds_return(self):
@@ -157,10 +162,10 @@ class InputTest(unittest.TestCase):
             return True
 
         self.paste.side_effect = offer
-        self.dev.chord = Mock()
+        self.dev._tap = Mock()
         self.window["app"] = "editor"
         self.dev.insert("α\nβ", foreground=self.window, role="text", validate=Mock())
-        self.dev.chord.assert_called_once_with(["Control_L", "v"])
+        self.dev._tap.assert_called_once_with(["Control_L", "v"])
 
     def test_nonempty_clipboard_uses_direct_typing(self):
         self.window["app"] = "editor"

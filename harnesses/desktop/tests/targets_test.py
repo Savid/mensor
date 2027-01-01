@@ -42,7 +42,7 @@ class Hyprland:
     def same_layers(before, now, points): return before == now
     def windows(self): return [self.active()]
     def focus(self, ident): pass
-    def chord(self, keys): pass
+    def chord(self, keys, *, target, verify): verify()
     def move(self, x, y): pass
     def button(self, name, down): pass
     def insert(self, text, **kwargs): pass
@@ -86,9 +86,8 @@ class Input(unittest.TestCase):
         return """ + field + "\n" + extra
         self.send(dict(policy=dict(backend=backend, **policy),
                        targets=(LINUX / "targets.py").read_text(), wlroots=display,
-                       wayland=display.replace("def chord(self, keys): pass", "def chord(self, keys, verify): verify()")
-                       .replace("def insert(self, text, **kwargs): pass",
-                                "def insert(self, text, validate, **kwargs): validate()") + PORTAL,
+                       wayland=display.replace("def insert(self, text, **kwargs): pass",
+                                               "def insert(self, text, validate, **kwargs): validate()") + PORTAL,
                        x11=display.replace("class Hyprland:", "class X11:"),
                        accessibility=reader))
 
@@ -281,7 +280,7 @@ Atspi.init()
 
     def test_page_uses_one_frame_and_rejects_reuse(self):
         display = DISPLAY.replace("if self.calls % 2:", "if False:").replace(
-            "def chord(self, keys): pass", 'def chord(self, keys): assert keys == ["Page_Down"]')
+            "target, verify): verify()", 'target, verify): assert keys == ["Page_Down"]')
         self.begin(display=display, field="None", extra="""
     def browser(self, read_text=False):
         assert read_text
@@ -335,7 +334,7 @@ Atspi.init()
                   "Control+A": ["Control_L", "a"], "A": ["Shift_L", "a"], "cmd+-": ["Super_L", "minus"]}
         for name, keys in chords.items():
             self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:").replace(
-                "def chord(self, keys): pass", f"def chord(self, keys): assert keys == {keys}"))
+                "target, verify): verify()", f"target, verify): assert keys == {keys}"))
             self.call("key", key=name, frame=self.shot())
 
     def test_a_request_refused_before_input_keeps_its_frame(self):

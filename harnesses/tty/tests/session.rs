@@ -312,6 +312,7 @@ fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
         ": $(sleep 0.5)",
         "read -t 0.5 x < <(sleep 1)",
         "stty -echo; sleep 0.5; stty echo",
+        "sleep 0.5 | python3 -c 'import os; os.splice(0, 1, 1)'",
     ] {
         let (_, r) = s.call(&["run", line]);
         assert_eq!(reason(&r), "done", "{line}: {r}");
@@ -319,6 +320,11 @@ fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
     // One whose first thread does not read asks all the same.
     let threaded = "python3 -c 'import threading; threading.Thread(target=input).start()'";
     let (_, r) = s.call(&["run", threaded]);
+    assert_eq!(r["facts"]["waiting"], "line", "{r}");
+    s.call(&["send", "bob\\r"]);
+    // So does one that splices what is typed into a pipe, as `cat` of coreutils 9.12 does.
+    let splice = "python3 -c 'import os; os.splice(0, os.pipe()[1], 99)'";
+    let (_, r) = s.call(&["run", splice]);
     assert_eq!(r["facts"]["waiting"], "line", "{r}");
     s.call(&["send", "bob\\r"]);
     // One that takes keys may work meanwhile, as one that passes them on does: a wait for its text goes on.

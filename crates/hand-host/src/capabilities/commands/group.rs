@@ -10,6 +10,7 @@ use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep};
 
 /// How long an end may take before what is left is an error.
@@ -23,7 +24,7 @@ pub(super) struct Started(Mutex<Vec<Leader>>);
 /// A command's first process, whose id is its group's, and when it started.
 /// A group keeps its id from being taken while any process is in it, but a
 /// group that has ended frees it for another, which the start tells apart.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Leader {
     pid: Pid,
     since: Option<u64>,
@@ -64,39 +65,49 @@ impl Started {
     pub(super) async fn end(&self) -> io::Result<()> {
         let deadline = Instant::now() + ENDING;
         loop {
-            let left = self.kill();
-            match left {
-                Ok(true) if Instant::now() < deadline => sleep(Duration::from_millis(5)).await,
-                Ok(true) => {
+            let (killed, refused) = self.kill();
+            if !killed.is_empty() {
+                // A look at every process takes milliseconds.
+                let look = spawn_blocking(move || (any_lives(&killed), killed));
+                let (left, killed) = look.await?;
+                if !left {
+                    self.forget(&killed);
+                } else if Instant::now() < deadline {
+                    sleep(Duration::from_millis(5)).await;
+                    continue;
+                } else {
                     let left = "what a command left running is still there";
                     return Err(io::Error::new(io::ErrorKind::TimedOut, left));
                 }
-                Ok(false) => return Ok(()),
-                Err(error) => return Err(error.into()),
             }
+            // Told once nothing else is left.
+            return refused.map_or(Ok(()), |error| Err(error.into()));
         }
     }
 
-    /// Kills every group, and gives whether one of them is still there. An
-    /// error is told once nothing else is.
-    fn kill(&self) -> Result<bool, Errno> {
+    /// Forgets `ended`, whose ids may be another's from now on.
+    fn forget(&self, ended: &[Leader]) {
         let mut groups = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut left, mut refused) = (false, None);
+        groups.retain(|group| !ended.contains(group));
+    }
+
+    /// Kills every group and forgets those that were gone. Gives the ones
+    /// killed, and why one could not be.
+    fn kill(&self) -> (Vec<Leader>, Option<Errno>) {
+        let mut groups = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut killed, mut refused) = (Vec::new(), None);
         groups.retain(|group| match group.kill() {
-            Ok(killed) => {
-                let lives = killed && lives(group.pid);
-                left |= lives;
-                lives
+            Ok(false) => false,
+            Ok(true) => {
+                killed.push(group.clone());
+                true
             }
             Err(error) => {
                 refused = Some(error);
                 true
             }
         });
-        match refused {
-            Some(error) if !left => Err(error),
-            _ => Ok(left),
-        }
+        (killed, refused)
     }
 }
 
@@ -109,9 +120,9 @@ impl Drop for Started {
     }
 }
 
-/// Whether a process of the group `group` has not ended, as far as `/proc`
+/// Whether a process of one of `groups` has not ended, as far as `/proc`
 /// tells. One that nobody has reaped yet has ended, but keeps its group.
-fn lives(group: Pid) -> bool {
+fn any_lives(groups: &[Leader]) -> bool {
     let Ok(processes) = std::fs::read_dir("/proc") else {
         return true;
     };
@@ -121,7 +132,8 @@ fn lives(group: Pid) -> bool {
         // The state, the parent and the group.
         let mut fields = fields.split_whitespace();
         let state = fields.next();
-        fields.nth(1).and_then(|own| own.parse().ok()) == Some(group.as_raw())
+        let own = fields.nth(1).and_then(|own| own.parse().ok());
+        groups.iter().any(|group| Some(group.pid.as_raw()) == own)
             && !matches!(state, Some("Z" | "X"))
     })
 }
@@ -211,5 +223,21 @@ impl Drop for Running {
         if self.armed {
             self.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_end_forgets_what_it_ended_as_its_id_may_be_anothers_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Started::default();
+        let leaves = "sleep 30 >/dev/null 2>&1 &";
+        let mut command = started.start(leaves, dir.path(), &[]).await.unwrap();
+        command.wait().await.unwrap();
+        started.end().await.unwrap();
+        assert_eq!(*started.0.lock().unwrap(), []);
     }
 }

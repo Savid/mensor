@@ -448,11 +448,15 @@ class X11:
             raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
         if submit:
             try:
-                self.chord(["Return"], target=foreground["id"])
+                self._tap(["Return"], foreground["id"])
             except Exception:
                 raise RuntimeError("text sent, Return unconfirmed. Inspect the screen") from None
 
-    def chord(self, keys, *, target):
+    def chord(self, keys, *, target, verify):
+        verify()
+        self._tap(keys, target)
+
+    def _tap(self, keys, target):
         if not target:
             raise ValueError("no focused X11 client, check state")
         self._check_layout()

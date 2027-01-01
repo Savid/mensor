@@ -14,7 +14,7 @@ listener.
    harnesses/desktop/macos/build.sh target/harness
    ```
 
-   `make build-harnesses` does both, for every harness. `desktop-harness` starts
+   `make build-harnesses` does both, for every harness that builds on a Mac. `desktop-harness` starts
    the `desktop-harness.app` that lies beside it.
 2. Ask for something. It answers `guard`, and macOS asks a person:
 

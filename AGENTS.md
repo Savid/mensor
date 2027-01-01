@@ -15,7 +15,7 @@ make check    # fmt-check, lint, test, deny and boundary, over mensor and the ha
 make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty, test-mind and test-mensor-harness too) over mensor's crates only
 make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-mind and test-mensor-harness too
 make fmt      # rustfmt
-make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck on every script: warnings refused
+make lint     # clippy on every target and feature (the pure crates for wasm and what runs on a Mac for macOS too), pedantic, the docs, and shellcheck on every script: warnings refused
 make test     # every native test, the end-to-end ones, the real tty-harness, and mind-harness and mensor-harness against a real mensor, included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
@@ -26,7 +26,7 @@ make test-postgres      # the Postgres store, and the end-to-end tests over it, 
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
 make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
 make test-mensor-harness  # mensor-harness running a real mensor deployment with a tty-harness hand, built from this repo (in make check)
-make test-macos         # what needs a Mac: the hand's commands, harness-kit, tty-harness and desktop-harness on it, without display access
+make test-macos         # what needs a Mac: the hand's commands, harness-kit, tty-harness, desktop-harness and agent-harness on it, without display access, and the harnesses' build
 make test-macos-screen  # desktop-harness on a disposable Mac's screen: CI's (needs sudo)
 make test-desktop       # desktop-harness on isolated Wayland and X11 displays in Docker
 make build-harnesses    # the harnesses' binaries, at target/harness
@@ -117,8 +117,9 @@ CI runs each of them for a change that needs it.
   zizmor. A new folder, or a crate the worker or a store comes to build on,
   joins its patterns. A job that is skipped counts as passed.
 - Only a change to desktop-harness's own code, `shared/coalition`, the hand's
-  commands, harness-kit, tty-harness, how a binary is stopped or the toolchain
-  waits for a Mac.
+  commands, harness-kit, tty-harness, agent-harness, how a binary is stopped or
+  the toolchain waits for a Mac. `make lint` checks what runs there on Linux,
+  for any change.
 - Actions are pinned by commit, tools by version, and the images a release
   is built from by digest. cargo-deny's version is in the `Makefile` and in
   `.github/actions/setup-rust`: change both.

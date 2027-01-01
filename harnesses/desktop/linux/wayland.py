@@ -595,7 +595,7 @@ class Wayland:
                 self._send("KeyboardKeysym", symbol, True)
             time.sleep(hold)
 
-    def chord(self, keys, verify):
+    def chord(self, keys, *, target, verify):
         symbols = [self._symbol(name) for name in keys]
         if len(set(symbols)) != len(symbols):
             raise ValueError("duplicate key in chord")

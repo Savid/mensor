@@ -9,10 +9,10 @@ mod policy;
 mod watch;
 
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use harness_kit::session::random_hex;
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use minds_client::api::{Failure, Status};
 use minds_client::{CALL, Client, named};
@@ -148,7 +148,7 @@ failed or been interrupted: `mind_wait` says which for your last prompt, and `mi
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
         policy.check()?;
-        let id = random(8)?;
+        let id = random_hex(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
         let watch = (policy.watch.as_deref())
             .map(|folder| watch::Watch::serve(folder, &id))
@@ -241,7 +241,7 @@ impl Mensor {
         let deployment = match &mut self.running {
             Some(deployment) => deployment,
             running @ None => {
-                let token = random(32).map_err(Problem::error)?;
+                let token = random_hex(32).map_err(Problem::error)?;
                 let started = Deployment::start(&self.policy, &self.folder, &token, until)?;
                 if let Some(watch) = &self.watch {
                     watch.host(watch::Host::Up(started.port(), started.pid(), token));
@@ -603,16 +603,4 @@ fn listed(names: &[&str]) -> String {
     } else {
         names.join(", ")
     }
-}
-
-/// `bytes` random bytes as hex, from the system's random source.
-fn random(bytes: usize) -> Result<String, String> {
-    let mut read = vec![0u8; bytes];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut read))
-        .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
-    Ok(read.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    }))
 }

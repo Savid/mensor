@@ -464,8 +464,8 @@ def raw(cmd, args, insert_deadline):
             raise TargetChanged("active window changed, take a new screenshot")
         wanted()
 
-    if keys and not managed:
-        return dev.chord(keys, verify)
+    if keys:
+        return dev.chord(keys, target=(foreground or {}).get("id"), verify=verify)
     if cmd == "insert" and not managed:
         # It asks once it knows the keys to press, and again while it types.
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
@@ -477,8 +477,6 @@ def raw(cmd, args, insert_deadline):
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
                           validate=check_field if field else None, deadline=insert_deadline, over=over,
                           **options)
-    if keys:
-        return dev.chord(keys, **({"target": foreground["id"]} if backend == "x11" else {}))
     dev.move(x, y)
     try:
         # The press can arrive even when its acknowledgement does not, so its release is
