@@ -1,0 +1,238 @@
+//! Codex: its command line and settings, its [hooks](https://learn.chatgpt.com/docs/hooks.md), what its window shows, and
+//! how it takes a message.
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::agent::{About, Agent, Did, Event, Heard, Shown, Skip, Start};
+use crate::terminal::Screen;
+use crate::thread::Thread;
+
+/// The hooks: Codex's name of each, and the one its settings use for its trust.
+const HOOKS: [(&str, &str); 6] = [
+    ("UserPromptSubmit", "user_prompt_submit"),
+    ("PreToolUse", "pre_tool_use"),
+    ("PostToolUse", "post_tool_use"),
+    ("Stop", "stop"),
+    ("SubagentStart", "subagent_start"),
+    ("SubagentStop", "subagent_stop"),
+];
+/// How long Codex waits for a hook at most, in seconds.
+const HOOK_S: u64 = 5;
+/// The tool of Codex's window that starts a thread beside this one, in the same Codex.
+const THREAD: &str = "mcp__codex_tui__create_thread";
+/// Its question about hooks that its user has not reviewed.
+const REVIEW: Skip = Skip {
+    // Escape has Codex go on without them, and saves nothing.
+    keys: "\\e",
+    fact: "hooks_left_out",
+    why: "Codex found hooks that its user has not reviewed, of this folder or of the user's own, and runs without them. \
+The user can review them by running `codex` there.",
+};
+
+#[derive(Debug)]
+pub(crate) struct Codex;
+
+impl Agent for Codex {
+    fn about(&self) -> &'static About {
+        &About {
+            name: "Codex",
+            needs: "Codex 0.180.0 or later",
+        }
+    }
+
+    /// Its settings count for this start only; all others are the user's.
+    fn launch(&self, thread: &Thread, hook: &str) -> Vec<String> {
+        let mut settings = hooks(hook);
+        // What `screen` reads.
+        settings.push("tui.terminal_title=[\"activity\",\"run-state\"]".to_owned());
+        // As Codex would ask of a repository it does not know, and save the answer among the user's settings.
+        settings.push(format!(
+            "projects={{{}={{trust_level=\"trusted\"}}}}",
+            json!(thread.folder)
+        ));
+        // Nobody is there to answer whether to update.
+        settings.push("check_for_update_on_startup=false".to_owned());
+        if let Some(effort) = &thread.effort {
+            settings.push(format!("model_reasoning_effort={}", json!(effort)));
+        }
+        // With a server that Codex shares among its sessions, a halt would end others' work, or not end all of this one's.
+        let mut argv: Vec<String> = [
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--no-daemon",
+        ]
+        .map(str::to_owned)
+        .into();
+        if let Some(model) = &thread.model {
+            argv.push(format!("--model={model}"));
+        }
+        for setting in settings {
+            argv.extend(["-c".to_owned(), setting]);
+        }
+        if !thread.id.is_empty() {
+            argv.extend(["resume".to_owned(), thread.id.clone()]);
+        }
+        argv
+    }
+
+    fn screen(&self, screen: &Screen, typed: bool) -> Shown {
+        // The row for messages holds the one typed, which may look like options itself.
+        let asks = screen.title.contains("Action Required") || !typed && options(&screen.text);
+        if asks && screen.text.contains("› 1. Review hooks") {
+            Shown::Skips(REVIEW)
+        } else if asks {
+            Shown::Asks
+        } else if screen.title.ends_with("Ready") {
+            Shown::Ready
+        } else {
+            Shown::Busy
+        }
+    }
+
+    fn entry(&self, text: &str) -> Result<String, String> {
+        if text.trim_start().starts_with(['!', '/']) {
+            return Err("Codex takes a message that begins with `!` or `/` as a command to itself, which cannot be followed: begin with a word".to_owned());
+        }
+        // A space at the end closes the menu that Codex opens for a name after `@` or `$`, where Enter would take its
+        // first item. Codex drops the space.
+        Ok(format!("{text} "))
+    }
+
+    fn hear(&self, mut said: Value) -> Option<Heard> {
+        let mut take = |name: &str| said.get_mut(name).map(Value::take).unwrap_or_default();
+        let (mut input, result) = (take("tool_input"), take("tool_response"));
+        let text = |name: &str| text(&said, name).unwrap_or_default();
+        let (id, tool) = (text("tool_use_id"), text("tool_name"));
+        let hook = text("hook_event_name");
+        let event = match hook.as_str() {
+            "UserPromptSubmit" => Event::Prompt(text("prompt")),
+            "SubagentStart" => Event::Starts,
+            "PreToolUse" => {
+                let starts = is(&tool, "spawn_agent").then(|| start(&id, &input, &Value::Null));
+                if input["message"].as_str().is_some_and(encrypted) {
+                    input["message"] = json!("(encrypted by Codex)");
+                }
+                Event::Step {
+                    id,
+                    tool,
+                    input,
+                    starts,
+                }
+            }
+            "PostToolUse" => Event::Stepped {
+                did: did(&id, &tool, &input, &result),
+                id,
+                tool,
+                result,
+            },
+            "Stop" | "SubagentStop" => Event::Over {
+                reply: text("last_assistant_message"),
+                // A thread that Codex's window started has nobody to report to.
+                reports: hook == "SubagentStop",
+            },
+            _ => return None,
+        };
+        Some(Heard {
+            session: text("session_id"),
+            helper: Some(text("agent_id")).filter(|id| !id.is_empty()),
+            kind: text("agent_type"),
+            turn: text("turn_id"),
+            event,
+        })
+    }
+}
+
+/// Codex's settings to run `command` at each hook. It runs only a hook whose hash its settings trust, so they hold the hash
+/// of this one, as Codex 0.180 makes it. Were it made otherwise, no hook would run.
+fn hooks(command: &str) -> Vec<String> {
+    let mut settings = Vec::new();
+    let mut trust = Vec::new();
+    for (event, label) in HOOKS {
+        let hook =
+            json!({"type": "command", "command": command, "timeout": HOOK_S, "async": false});
+        // serde_json writes an object's keys in order, as Codex does before it hashes.
+        let known = json!({"event_name": label, "hooks": [hook]}).to_string();
+        let hash = Sha256::digest(known.as_bytes());
+        settings.push(format!(
+            "hooks.{event}=[{{hooks=[{{type=\"command\",command={},timeout={HOOK_S}}}]}}]",
+            json!(command)
+        ));
+        trust.push(format!(
+            "\"/<session-flags>/config.toml:{label}:0:0\"={{trusted_hash=\"sha256:{hash:x}\"}}"
+        ));
+    }
+    settings.push(format!("hooks.state={{{}}}", trust.join(",")));
+    settings
+}
+
+/// Whether options to choose from stand where a message is typed otherwise.
+fn options(text: &str) -> bool {
+    // The one that Enter takes begins as that row does, and is the last to do so: messages from before do too.
+    let rows: Vec<&str> = text.lines().map(str::trim_start).collect();
+    let options = || {
+        let at = rows.iter().rposition(|row| row.starts_with('›'))?;
+        let (number, _) = rows[at].strip_prefix("› ")?.split_once(". ")?;
+        let number: usize = number.parse().ok()?;
+        let is = |row: &&str, number: usize| row.starts_with(&format!("{number}. "));
+        let next = rows[at..].iter().any(|row| is(row, number + 1));
+        let before = number > 1 && rows[..at].iter().any(|row| is(row, number - 1));
+        Some(next || before)
+    };
+    options() == Some(true)
+}
+
+/// What the call `id` of `tool` did to a helper, by its `answer`. A call that failed has none.
+fn did(id: &str, tool: &str, input: &Value, answer: &Value) -> Option<Did> {
+    let ends = ["interrupt_agent", "stop_agent", "close_agent"];
+    if ends.iter().any(|name| is(tool, name)) {
+        return Some(Did::Interrupted {
+            target: text(input, "target")?,
+            root: "/root",
+        });
+    }
+    let mut start = if tool == THREAD || is(tool, "spawn_agent") {
+        start(id, input, &inner(answer))
+    } else {
+        return None;
+    };
+    if tool == THREAD {
+        start.name = start.name.or(text(input, "title"));
+        start.task = text(input, "prompt");
+    }
+    Some(Did::Started(start))
+}
+
+/// What the call `id` tells of the helper it starts.
+fn start(id: &str, input: &Value, answer: &Value) -> Start {
+    Start {
+        helper: text(answer, "agent_id").or(text(answer, "threadId")),
+        name: text(answer, "task_name").or(text(answer, "nickname")),
+        task: text(input, "message").filter(|text| !encrypted(text)),
+        // Those that a script of its model makes may, whose ids begin otherwise than the model's own.
+        outlasts: !id.starts_with("call_"),
+    }
+}
+
+/// Whether `tool` is Codex's own of that `name`, which comes after that of its group.
+fn is(tool: &str, name: &str) -> bool {
+    tool.ends_with(name) && !tool.starts_with("mcp__")
+}
+
+/// Whether `text` is what a helper wrote to another, which Codex encrypts: it says nothing to anybody else.
+fn encrypted(text: &str) -> bool {
+    text.starts_with("gAAAA")
+}
+
+/// What a tool answered: JSON in a text, which an MCP server's answer holds.
+fn inner(answer: &Value) -> Value {
+    let text = answer["content"][0]["text"].as_str().or(answer.as_str());
+    text.map_or_else(
+        || answer.clone(),
+        |text| serde_json::from_str(text).unwrap_or_default(),
+    )
+}
+
+fn text(from: &Value, name: &str) -> Option<String> {
+    from[name].as_str().map(str::to_owned)
+}

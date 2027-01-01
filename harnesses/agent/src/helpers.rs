@@ -1,19 +1,20 @@
-//! The helpers under a thread: the agents that its Codex starts, and that those start. Codex's hooks give a helper's id as it
-//! starts, and apart from that who asked for one, by what name. They are put together only where no other helper can be meant.
+//! The helpers under a thread: those that its agent starts, and that those start. The hooks give a helper's id as it starts,
+//! and apart from that who asked for one, by what name. They are put together only where no other helper can be meant.
 
 use std::collections::BTreeSet;
 
 use harness_kit::reply::clip;
 use serde_json::{Value, json};
 
+use crate::agent::{Did, Start};
 use crate::thread::{CUT, State};
 
 /// A helper under a thread, or under another helper there.
 #[derive(Debug, Default)]
 pub(crate) struct Helper {
-    /// Codex's id for it.
+    /// The agent's id for it.
     pub(crate) id: String,
-    /// What Codex calls its kind, as `default`.
+    /// What the agent calls its kind, as `default`. One with a session of its own has none.
     kind: String,
     /// The thread or helper that started it, if that is sure, as are the next two.
     under: Option<String>,
@@ -52,8 +53,8 @@ impl Helper {
     fn of(&mut self, call: &Call) {
         self.call.clone_from(&call.id);
         self.under = Some(call.by.clone());
-        self.name.clone_from(&call.name);
-        self.task.clone_from(&call.task);
+        self.name.clone_from(&call.start.name);
+        self.task.clone_from(&call.start.task);
     }
 }
 
@@ -63,25 +64,8 @@ struct Call {
     id: String,
     /// The thread or helper whose call it is.
     by: String,
-    name: Option<String>,
-    task: Option<String>,
-    /// The helper's id, if Codex's answer has it.
-    helper: Option<String>,
+    start: Start,
     answered: bool,
-}
-
-impl Call {
-    fn new(by: &str, id: &str, input: &Value) -> Call {
-        let task = input["message"].as_str().filter(|text| !encrypted(text));
-        Call {
-            id: id.to_owned(),
-            by: by.to_owned(),
-            name: None,
-            task: task.map(str::to_owned),
-            helper: None,
-            answered: false,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -100,18 +84,19 @@ impl Helpers {
         self.list.iter_mut().find(|helper| helper.id == id)
     }
 
-    /// The helper `id`, of that `kind`, is at work in `turn`, as the hook `event` says: whether it was at rest.
-    pub(crate) fn at_work(&mut self, id: &str, kind: &str, turn: &str, event: &str) -> bool {
+    /// The helper `id`, of that `kind`, is at work in `turn`, as a hook says, that of its start if it
+    /// `starts`: whether it was at rest.
+    pub(crate) fn at_work(&mut self, id: &str, kind: &str, turn: &str, starts: bool) -> bool {
         if self.get(id).is_none() {
             let mut helper = Helper {
                 id: id.to_owned(),
                 kind: kind.to_owned(),
                 ..Helper::default()
             };
-            let open = |call: &Call| call.helper.is_none();
-            let its = |call: &Call| call.helper.as_deref() == Some(id);
+            let open = |call: &Call| call.start.helper.is_none();
+            let its = |call: &Call| call.start.helper.as_deref() == Some(id);
             let mut may: Vec<_> = self.calls.iter().filter(|call| its(call)).collect();
-            if may.is_empty() && event == "SubagentStart" {
+            if may.is_empty() && starts {
                 may = self.calls.iter().filter(|call| open(call)).collect();
             }
             if let [call] = may[..] {
@@ -141,51 +126,39 @@ impl Helpers {
 
     /// Once as many helpers came of the open calls as there are, none of those starts another.
     fn settle(&mut self) {
-        let open = self.calls.iter().filter(|call| call.helper.is_none());
+        let open = (self.calls.iter()).filter(|call| call.start.helper.is_none());
         if open.count() <= self.unsure.len() {
-            self.calls.retain(|call| call.helper.is_some());
+            self.calls.retain(|call| call.start.helper.is_some());
             self.unsure.clear();
         }
     }
 
-    /// `by` calls `tool` with that `input`.
-    pub(crate) fn called(&mut self, by: &str, id: &str, tool: &str, input: &Value) {
-        if is(tool, "spawn_agent") {
-            self.calls.push(Call::new(by, id, input));
-        }
+    /// `by` makes the call `id`, which may `start` one.
+    pub(crate) fn called(&mut self, by: &str, id: &str, start: Start) {
+        self.calls.push(Call {
+            id: id.to_owned(),
+            by: by.to_owned(),
+            start,
+            answered: false,
+        });
     }
 
-    /// That call was answered, which one that failed is not. The helper at work that it interrupted, if it did that.
-    pub(crate) fn answered(
-        &mut self,
-        by: &str,
-        id: &str,
-        tool: &str,
-        input: &Value,
-        answer: &Value,
-    ) -> Option<String> {
-        let text = |from: &Value, name: &str| from[name].as_str().map(str::to_owned);
-        let ends = ["interrupt_agent", "stop_agent", "close_agent"];
-        if ends.iter().any(|name| is(tool, name)) {
-            return self.named(by, input["target"].as_str()?);
-        }
-        let mut call = if tool == THREAD {
-            let mut call = Call::new(by, id, input);
-            (call.name, call.task) = (text(input, "title"), text(input, "prompt"));
-            call
-        } else if is(tool, "spawn_agent") {
-            Call::new(by, id, input)
-        } else {
-            return None;
+    /// That call was answered, which one that failed is not, and `did` this. The helper at work that it interrupted, if it
+    /// did that.
+    pub(crate) fn answered(&mut self, by: &str, id: &str, did: Did) -> Option<String> {
+        let start = match did {
+            Did::Interrupted { target, root } => return self.named(by, &target, root),
+            Did::Started(start) => start,
         };
-        let answer = inner(answer);
-        call.answered = true;
-        call.helper = text(&answer, "agent_id").or(text(&answer, "threadId"));
-        call.name = text(&answer, "task_name")
-            .or(text(&answer, "nickname"))
-            .or(call.name);
-        let its =
-            |helper: &&mut Helper| helper.call == id || call.helper.as_ref() == Some(&helper.id);
+        let call = Call {
+            id: id.to_owned(),
+            by: by.to_owned(),
+            start,
+            answered: true,
+        };
+        let its = |helper: &&mut Helper| {
+            helper.call == id || call.start.helper.as_ref() == Some(&helper.id)
+        };
         if let Some(helper) = self.list.iter_mut().find(its) {
             helper.of(&call);
             self.unsure.remove(&helper.id);
@@ -193,32 +166,32 @@ impl Helpers {
             self.calls.retain(|call| call.id != id);
         } else if let Some(open) = self.calls.iter_mut().find(|call| call.id == id) {
             *open = call;
-        } else if call.helper.is_some() {
+        } else if call.start.helper.is_some() {
             self.calls.push(call);
         }
         self.settle();
         None
     }
 
-    /// The turn of `by` is over, and with it the calls of its model: one without an answer failed. Those that a script of
-    /// its model makes, whose ids begin otherwise, may still start a helper.
+    /// The turn of `by` is over, and with it the calls of its model: one without an answer failed, unless it
+    /// outlasts the turn.
     pub(crate) fn over(&mut self, by: &str) {
-        (self.calls).retain(|call| call.by != by || call.answered || !call.id.starts_with("call_"));
+        (self.calls).retain(|call| call.by != by || call.answered || call.start.outlasts);
         self.settle();
     }
 
-    /// No call will start a helper any more: their Codex has ended.
+    /// No call will start a helper any more: their agent has ended.
     pub(crate) fn end(&mut self) {
         self.calls.clear();
         self.unsure.clear();
     }
 
     /// The helper at work that `by` names `target`, if that can be no other.
-    fn named(&self, by: &str, target: &str) -> Option<String> {
+    fn named(&self, by: &str, target: &str, root: &str) -> Option<String> {
         let caller = self.list.iter().find(|helper| helper.id == by);
         // One that was started as a thread, which has no kind, is at the root of names of its own.
         let caller = caller.filter(|helper| !helper.kind.is_empty());
-        let path = caller.map_or(Some("/root"), |helper| helper.name.as_deref());
+        let path = caller.map_or(Some(root), |helper| helper.name.as_deref());
         let path = path.map(|path| format!("{path}/{target}"));
         let is = |helper: &&Helper| {
             let name = helper.name.as_ref();
@@ -230,26 +203,4 @@ impl Helpers {
         // One that names itself ends its turn by itself, which a hook tells.
         (one.works() && one.id != by).then(|| one.id.clone())
     }
-}
-
-/// The tool of Codex's window that starts a thread beside this one, in the same Codex.
-const THREAD: &str = "mcp__codex_tui__create_thread";
-
-/// Whether `tool` is Codex's own of that `name`, which comes after that of its group.
-fn is(tool: &str, name: &str) -> bool {
-    tool.ends_with(name) && !tool.starts_with("mcp__")
-}
-
-/// Whether `text` is what a helper wrote to another, which Codex encrypts.
-pub(crate) fn encrypted(text: &str) -> bool {
-    text.starts_with("gAAAA")
-}
-
-/// What a tool answered: JSON in a text, which an MCP server's answer holds.
-fn inner(answer: &Value) -> Value {
-    let text = answer["content"][0]["text"].as_str().or(answer.as_str());
-    text.map_or_else(
-        || answer.clone(),
-        |text| serde_json::from_str(text).unwrap_or_default(),
-    )
 }

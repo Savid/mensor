@@ -1,9 +1,11 @@
 # agent-harness
 
-[Codex](https://learn.chatgpt.com/docs/codex) threads behind the [harness contract](../kit/HARNESS.md). A thread is a
-Codex agent working on its own in a folder of this machine, in the real, unmodified `codex` program. The harness types
-to it in a terminal. Codex's own [hooks](https://learn.chatgpt.com/docs/hooks.md) tell what it and the helpers under it do,
-and give its answer.
+Threads of a coding agent behind the [harness contract](../kit/HARNESS.md). A thread is an agent working on its own in a
+folder of this machine, in its real, unmodified program. The harness types to it in a terminal. The agent's own hooks tell
+what it and the helpers under it do, and give its answer.
+
+[Codex](https://learn.chatgpt.com/docs/codex), with its [hooks](https://learn.chatgpt.com/docs/hooks.md), is the only agent
+so far. All that holds for it alone is in one file, `src/codex.rs`, and what follows speaks of it.
 
 **Codex runs with `--dangerously-bypass-approvals-and-sandbox`, as the user who runs the harness.** It can do all that
 this user can, nothing it does is asked about, and a caller cannot choose otherwise. Whoever adds this harness decides

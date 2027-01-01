@@ -1,9 +1,11 @@
-//! agent-harness: Codex threads on this machine, behind the harness contract. A thread runs in the real `codex` program,
-//! in a terminal, as the user would run it with no sandbox and no questions. The harness types to it, and Codex's own
-//! hooks tell what it does and give its answer.
+//! agent-harness: threads of a coding agent on this machine, behind the harness contract. A thread runs in the agent's real
+//! program, in a terminal, as the user would run it with no sandbox and no questions. The harness types to it, and the
+//! agent's own hooks tell what it does and give its answer. Codex is the only agent so far.
 
 #![forbid(unsafe_code)]
 
+mod agent;
+mod codex;
 mod helpers;
 pub mod hooks;
 mod record;
@@ -18,16 +20,18 @@ use std::time::{Duration, Instant};
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use serde_json::{Value, json};
 
+use agent::{Agent, Shown, Skip};
+use codex::Codex;
 use helpers::Helper;
 use hooks::Desk;
 use record::{Log, Record};
 use terminal::Terminal;
 use thread::{STEPS, State, Thread, cap};
 
-/// How long Codex may take until it waits for a prompt, and then to take one.
+/// How long an agent may take until it waits for a prompt, and then to take one.
 const START: Duration = Duration::from_secs(40);
 const TAKE: Duration = Duration::from_secs(10);
-/// How often the terminal is looked at while Codex starts, and while a thread is waited for.
+/// How often the terminal is looked at while an agent starts, and while a thread is waited for.
 const LOOK: Duration = Duration::from_millis(200);
 const WATCH: Duration = Duration::from_secs(3);
 /// How long a helper's report may take to wake the thread it is for.
@@ -47,17 +51,17 @@ const PAGE_MAX: u64 = 1_000_000;
 const UNKNOWN: &str = "no such thread of this session: `threads` lists them";
 
 /// The harness: the threads this session started.
-pub struct Codex {
+pub struct Agents {
     dir: PathBuf,
     /// How many terminals were made for them.
     terminals: usize,
     desk: Desk,
     log: Log,
-    /// What Codex runs as its hook, a line for the shell.
+    /// What an agent runs as its hook, a line for the shell.
     hook: String,
 }
 
-impl Harness for Codex {
+impl Harness for Agents {
     const NAME: &'static str = "agent-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "Codex threads, each the real `codex` program working on its own in a folder of this machine, with all the \
@@ -129,18 +133,19 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
         ]
     }
 
-    // Each session runs Codex of its own.
+    // Each session runs agents of its own.
     fn sessions(_: &Args) -> Result<Sessions, String> {
         Ok(Sessions::Independent)
     }
 
-    fn open(dir: &Path, _: &Args) -> Result<Codex, String> {
+    fn open(dir: &Path, _: &Args) -> Result<Agents, String> {
         let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let socket = dir.join("hooks");
         let hook = hook(&socket)?;
-        let desk = Desk::open(&socket).map_err(|e| format!("cannot hear Codex's hooks: {e}"))?;
+        let desk =
+            Desk::open(&socket).map_err(|e| format!("cannot hear the agents' hooks: {e}"))?;
         let log = Log::new(&dir).map_err(|e| format!("cannot keep a record: {e}"))?;
-        Ok(Codex {
+        Ok(Agents {
             dir,
             terminals: 0,
             desk,
@@ -179,14 +184,17 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
             still.extend(self.end(at, None).err());
         }
         if still.is_empty() {
-            Reply::new(Reason::Done, "stopped, with all that Codex had started")
+            Reply::new(
+                Reason::Done,
+                "stopped, with all that its agents had started",
+            )
         } else {
             Reply::error(still.join("; "))
         }
     }
 }
 
-impl Codex {
+impl Agents {
     fn find(&self, id: &str) -> Result<usize, &'static str> {
         let threads = self.desk.threads();
         threads.iter().position(|t| t.id == id).ok_or(UNKNOWN)
@@ -194,9 +202,10 @@ impl Codex {
 
     fn start(&mut self, args: &Args) -> Reply {
         let prompt = args.text("prompt").unwrap_or_default();
-        if let Err(why) = usable(prompt) {
-            return Reply::refused(why);
-        }
+        let entry = match entry(&Codex, prompt) {
+            Ok(entry) => entry,
+            Err(why) => return Reply::refused(why),
+        };
         let folder = PathBuf::from(args.text("folder").unwrap_or_default());
         let folder = match folder.canonicalize() {
             Ok(real) if folder.is_absolute() && real.is_dir() && real.to_str().is_some() => real,
@@ -211,11 +220,17 @@ impl Codex {
         let at = {
             let mut threads = self.desk.threads();
             let record = Record::new(self.log.clone());
-            threads.push(Thread::new(folder, owned("model"), owned("effort"), record));
+            threads.push(Thread::new(
+                &Codex,
+                folder,
+                owned("model"),
+                owned("effort"),
+                record,
+            ));
             threads.len() - 1
         };
-        match self.run(at, prompt) {
-            Ok(left_out) => self.told(at, "started", left_out),
+        match self.run(at, &entry) {
+            Ok(skipped) => self.told(at, "started", skipped),
             Err(why) => {
                 let mut threads = self.desk.threads();
                 // One that could not be ended stays, to be halted.
@@ -228,54 +243,60 @@ impl Codex {
     }
 
     fn send(&mut self, at: usize, text: &str) -> Reply {
-        if let Err(why) = usable(text) {
-            return Reply::refused(why);
-        }
-        // Its Codex may have ended meanwhile.
+        let agent = self.desk.threads()[at].agent;
+        let entry = match entry(agent, text) {
+            Ok(entry) => entry,
+            Err(why) => return Reply::refused(why),
+        };
+        // Its agent may have ended meanwhile.
         if let Err(why) = self.watch(at) {
             return Reply::error(why);
         }
         let terminal = self.desk.threads()[at].terminal.clone();
         let Some(terminal) = terminal else {
-            return match self.run(at, text) {
-                Ok(left_out) => self.told(at, "goes on", left_out),
+            return match self.run(at, &entry) {
+                Ok(skipped) => self.told(at, "goes on", skipped),
                 Err(why) => Reply::error(why),
             };
         };
-        match self.say(at, &terminal, text) {
-            Ok(true) => self.told(at, "has the message", false),
+        match self.say(at, &terminal, &entry) {
+            Ok(true) => self.told(at, "has the message", None),
             Ok(false) => Reply::new(
                 Reason::Changed,
-                "the message was typed, and Codex has not taken it yet: `thread_wait` tells",
+                format!(
+                    "the message was typed, and {} has not taken it yet: `thread_wait` tells",
+                    agent.about().name
+                ),
             ),
             Err(why) => Reply::error(why),
         }
     }
 
-    /// Runs Codex for the thread at `at`, and gives it `prompt`: whether Codex left out hooks. If it does not take the
-    /// prompt, all is ended again.
-    fn run(&mut self, at: usize, prompt: &str) -> Result<bool, String> {
+    /// Runs the agent of the thread at `at`, and gives it the prompt in `entry`: what it asked and went on without. If it
+    /// does not take the prompt, all is ended again.
+    fn run(&mut self, at: usize, entry: &str) -> Result<Option<Skip>, String> {
         self.terminals += 1;
         let terminal = Terminal::new(self.dir.join(format!("terminal-{}", self.terminals)));
-        let (folder, argv) = {
+        let (agent, folder, argv) = {
             let mut threads = self.desk.threads();
             let thread = &mut threads[at];
             thread.terminal = Some(terminal.clone());
             thread.number = self.terminals;
-            (
-                thread.folder.clone(),
-                argv(thread, &format!("{} {}", self.hook, self.terminals)),
-            )
+            let hook = format!("{} {}", self.hook, self.terminals);
+            let argv = thread.agent.launch(thread, &hook);
+            (thread.agent, thread.folder.clone(), argv)
         };
-        let run = open(&terminal, &folder, &argv).and_then(|left_out| {
-            let taken = self.say(at, &terminal, prompt)?;
-            Ok(taken.then_some(left_out))
+        let run = open(agent, &terminal, &folder, &argv).and_then(|skipped| {
+            let taken = self.say(at, &terminal, entry)?;
+            Ok(taken.then_some(skipped))
         });
         let why = match run {
-            Ok(Some(left_out)) => return Ok(left_out),
+            Ok(Some(skipped)) => return Ok(skipped),
             Ok(None) => format!(
-                "Codex ran none of this harness's hooks within {} s, so it cannot be followed; this harness needs Codex 0.180.0 or later",
-                TAKE.as_secs()
+                "{} ran none of this harness's hooks within {} s, so it cannot be followed; this harness needs {}",
+                agent.about().name,
+                TAKE.as_secs(),
+                agent.about().needs
             ),
             Err(why) => why,
         };
@@ -285,10 +306,14 @@ impl Codex {
         })
     }
 
-    /// Types `text` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
-    fn say(&self, at: usize, terminal: &Terminal, text: &str) -> Result<bool, String> {
-        self.desk.threads()[at].typed = true;
-        if let Err(why) = terminal.say(text) {
+    /// Types `entry` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
+    fn say(&self, at: usize, terminal: &Terminal, entry: &str) -> Result<bool, String> {
+        let agent = {
+            let thread = &mut self.desk.threads()[at];
+            thread.typed = true;
+            thread.agent
+        };
+        if let Err(why) = terminal.say(agent, entry) {
             self.desk.threads()[at].typed = false;
             return Err(why);
         }
@@ -456,7 +481,7 @@ impl Codex {
         )
     }
 
-    /// Looks at the terminal of the thread at `at` for what no hook tells: that Codex has ended, that its turn has with no
+    /// Looks at the terminal of the thread at `at` for what no hook tells: that its agent has ended, that its turn has with no
     /// answer, that a helper's report started none, or that it asks its user something, which is given.
     fn watch(&mut self, at: usize) -> Result<Option<String>, String> {
         let seen = self.look(at);
@@ -471,17 +496,20 @@ impl Codex {
         };
         let screen = terminal.look()?;
         if !screen.running {
-            let why = format!("Codex ended before its work did:\n{}", screen.end());
+            let name = self.desk.threads()[at].agent.about().name;
+            let why = format!("{name} ended before its work did:\n{}", screen.end());
             self.end(at, Some(why))?;
             return Ok(None);
         }
         let mut threads = self.desk.threads();
         let thread = &mut threads[at];
+        let shown = thread.agent.screen(&screen, false);
+        let ready = matches!(shown, Shown::Ready);
         // While the window says that it works, it may have been woken: no hook tells of that before its first step.
-        if screen.ready() && matches!(&thread.reports, Some((_, at)) if at.elapsed() >= REPORT) {
+        if ready && matches!(&thread.reports, Some((_, at)) if at.elapsed() >= REPORT) {
             thread.reports = None;
         }
-        if !(screen.asks() || screen.ready() && thread.open()) {
+        if !(shown.asks() || ready && thread.open()) {
             thread.doubted = None;
             return Ok(None);
         }
@@ -489,7 +517,7 @@ impl Codex {
         if thread.doubted.get_or_insert_with(Instant::now).elapsed() < WATCH {
             return Ok(None);
         }
-        if screen.asks() {
+        if shown.asks() {
             return Ok(Some(screen.end().to_owned()));
         }
         // As when it was interrupted, or could not reach its model.
@@ -526,7 +554,7 @@ impl Codex {
             let _ = write!(view, "\n{id} may still work: {why}");
         }
         let reply = if working.is_empty() {
-            view += "\nall that Codex had started has ended; work it handed to a service that already ran (tmux, systemd, docker) \
+            view += "\nall that these threads had started has ended; work it handed to a service that already ran (tmux, systemd, docker) \
 may go on. `thread_send` has a thread go on";
             Reply::new(Reason::Done, "")
         } else {
@@ -541,7 +569,7 @@ may go on. `thread_send` has a thread go on";
             .facts(&json!({"interrupted": interrupted, "working": working}))
     }
 
-    /// Ends the Codex of the thread at `at` and all that runs under it, `why` if it ended itself: whether that cut something
+    /// Ends the agent of the thread at `at` and all that runs under it, `why` if it ended itself: whether that cut something
     /// short.
     fn end(&mut self, at: usize, why: Option<String>) -> Result<bool, String> {
         let terminal = self.desk.threads()[at].terminal.clone();
@@ -570,7 +598,7 @@ may go on. `thread_send` has a thread go on";
             .facts(&json!({"threads": facts}))
     }
 
-    fn told(&self, at: usize, what: &str, left_out: bool) -> Reply {
+    fn told(&self, at: usize, what: &str, skipped: Option<Skip>) -> Reply {
         let threads = self.desk.threads();
         let thread = &threads[at];
         let mut facts = facts(thread);
@@ -579,10 +607,9 @@ may go on. `thread_send` has a thread go on";
             thread.id,
             thread.folder.display()
         );
-        if left_out {
-            facts["hooks_left_out"] = json!(true);
-            view += "\nCodex found hooks that its user has not reviewed, of this folder or of the user's own, and runs without them. \
-The user can review them by running `codex` there.";
+        if let Some(skip) = skipped {
+            facts[skip.fact] = json!(true);
+            let _ = write!(view, "\n{}", skip.why);
         }
         Reply::new(Reason::Done, "").view(view).facts(&facts)
     }
@@ -652,33 +679,41 @@ fn tell(thread: &mut Thread, asked: Option<&str>, args: &Args, helpers: bool) ->
     (data, facts)
 }
 
-/// Starts Codex in `terminal`, and waits until it waits for a prompt: whether it left out hooks.
-fn open(terminal: &Terminal, folder: &Path, argv: &[String]) -> Result<bool, String> {
+/// Starts `agent` in `terminal`, and waits until it waits for a prompt: what it asked and went on without.
+fn open(
+    agent: &dyn Agent,
+    terminal: &Terminal,
+    folder: &Path,
+    argv: &[String],
+) -> Result<Option<Skip>, String> {
+    let name = agent.about().name;
     terminal.start(folder, argv)?;
     let until = Instant::now() + START;
-    let mut left_out = false;
+    let mut skipped = None;
     loop {
         let screen = terminal.look()?;
         if !screen.running {
-            return Err(format!("Codex ended as it started:\n{}", screen.end()));
+            return Err(format!("{name} ended as it started:\n{}", screen.end()));
         }
-        if screen.ready() {
-            return Ok(left_out);
-        }
-        if screen.text.contains("› 1. Review hooks") {
-            // Escape has Codex go on without them, and saves nothing.
-            left_out = true;
-            terminal.press("\\e")?;
-        } else if screen.asks() {
-            return Err(format!(
-                "Codex asks its user something first, to be answered once by running `codex` in {}. It shows:\n{}",
-                folder.display(),
-                screen.end()
-            ));
+        match agent.screen(&screen, false) {
+            Shown::Ready => return Ok(skipped),
+            Shown::Busy => {}
+            Shown::Skips(skip) => {
+                terminal.press(skip.keys)?;
+                skipped = Some(skip);
+            }
+            Shown::Asks => {
+                return Err(format!(
+                    "{name} asks its user something first, to be answered once by running `{}` in {}. It shows:\n{}",
+                    argv[0],
+                    folder.display(),
+                    screen.end()
+                ));
+            }
         }
         if Instant::now() >= until {
             return Err(format!(
-                "Codex did not get ready within {} s. It shows:\n{}",
+                "{name} did not get ready within {} s. It shows:\n{}",
                 START.as_secs(),
                 screen.end()
             ));
@@ -741,15 +776,12 @@ fn facts(thread: &Thread) -> Value {
     facts
 }
 
-/// Whether Codex takes `text` as a prompt, and not as a command to itself, which no hook tells of.
-fn usable(text: &str) -> Result<(), String> {
-    if text.trim_start().starts_with(['!', '/']) {
-        return Err("Codex takes a message that begins with `!` or `/` as a command to itself, which cannot be followed: begin with a word".to_owned());
-    }
+/// What to paste into the window of `agent` to send it `text`, or why that cannot be sent.
+fn entry(agent: &dyn Agent, text: &str) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err("the message is empty".to_owned());
     }
-    Ok(())
+    agent.entry(text)
 }
 
 /// The line that has this program tell the daemon at `socket`.
@@ -760,40 +792,4 @@ fn hook(socket: &Path) -> Result<String, String> {
         Ok(format!("'{}'", path.replace('\'', r"'\''")))
     };
     Ok(format!("{} hook {}", quoted(&exe)?, quoted(socket)?))
-}
-
-/// The command line of `thread`'s Codex, which runs `hook` as its hooks. Its settings count for this start only; all
-/// others are the user's.
-fn argv(thread: &Thread, hook: &str) -> Vec<String> {
-    let mut settings = hooks::settings(hook);
-    // What `Screen` reads.
-    settings.push("tui.terminal_title=[\"activity\",\"run-state\"]".to_owned());
-    // As Codex would ask of a repository it does not know, and save the answer among the user's settings.
-    settings.push(format!(
-        "projects={{{}={{trust_level=\"trusted\"}}}}",
-        json!(thread.folder)
-    ));
-    // Nobody is there to answer whether to update.
-    settings.push("check_for_update_on_startup=false".to_owned());
-    if let Some(effort) = &thread.effort {
-        settings.push(format!("model_reasoning_effort={}", json!(effort)));
-    }
-    // With a server that Codex shares among its sessions, a halt would end others' work, or not end all of this one's.
-    let mut argv: Vec<String> = [
-        "codex",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--no-daemon",
-    ]
-    .map(str::to_owned)
-    .into();
-    if let Some(model) = &thread.model {
-        argv.push(format!("--model={model}"));
-    }
-    for setting in settings {
-        argv.extend(["-c".to_owned(), setting]);
-    }
-    if !thread.id.is_empty() {
-        argv.extend(["resume".to_owned(), thread.id.clone()]);
-    }
-    argv
 }

@@ -1,4 +1,4 @@
-//! The terminal Codex runs in: a [tty-harness](../../tty) session of its own, so that all Codex starts ends with it.
+//! The terminal an agent runs in: a [tty-harness](../../tty) session of its own, so that all the agent starts ends with it.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -7,6 +7,8 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+use crate::agent::Agent;
 
 /// How long an answer may take, and that to a start.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -26,18 +28,13 @@ pub(crate) struct Terminal {
 pub(crate) struct Screen {
     /// The program in it runs.
     pub(crate) running: bool,
-    /// The window's title, which Codex is set to keep at what it does.
-    title: String,
+    /// The window's title.
+    pub(crate) title: String,
     /// The rows that hold text.
     pub(crate) text: String,
 }
 
 impl Screen {
-    /// Codex waits for a prompt.
-    pub(crate) fn ready(&self) -> bool {
-        self.title.ends_with("Ready") && !self.asks()
-    }
-
     /// The end of what it shows.
     pub(crate) fn end(&self) -> &str {
         let mut from = self.text.len().saturating_sub(SCREEN);
@@ -45,28 +42,6 @@ impl Screen {
             from += 1;
         }
         &self.text[from..]
-    }
-
-    /// Codex asks its user something.
-    pub(crate) fn asks(&self) -> bool {
-        // Its options stand where a message is typed otherwise. The one that Enter takes begins as that row does, and is
-        // the last to do so: messages from before do too.
-        let rows: Vec<&str> = self.text.lines().map(str::trim_start).collect();
-        let options = || {
-            let at = rows.iter().rposition(|row| row.starts_with('›'))?;
-            let (number, _) = rows[at].strip_prefix("› ")?.split_once(". ")?;
-            let number: usize = number.parse().ok()?;
-            let is = |row: &&str, number: usize| row.starts_with(&format!("{number}. "));
-            let next = rows[at..].iter().any(|row| is(row, number + 1));
-            let before = number > 1 && rows[..at].iter().any(|row| is(row, number - 1));
-            Some(next || before)
-        };
-        self.titled_so() || options() == Some(true)
-    }
-
-    /// Its title says that it does.
-    fn titled_so(&self) -> bool {
-        self.title.contains("Action Required")
     }
 }
 
@@ -164,30 +139,25 @@ impl Terminal {
         .map(drop)
     }
 
-    /// Pastes `text` and enters it, unless Codex asks its user something: Enter would answer that.
-    pub(crate) fn say(&self, text: &str) -> Result<(), String> {
-        // A space at the end closes the menu that Codex opens for a name after `@` or `$`, where Enter would take its
-        // first item. Codex drops the space.
-        let text = format!("{text} ");
-        let asks = |screen: &Screen| {
-            Err(format!(
-                "Codex asks its user something, to be answered in its window, so the message was not entered. It shows:\n{}",
-                screen.end()
-            ))
+    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that.
+    pub(crate) fn say(&self, agent: &dyn Agent, entry: &str) -> Result<(), String> {
+        let free = |typed: bool| {
+            let screen = self.look()?;
+            if agent.screen(&screen, typed).asks() {
+                return Err(format!(
+                    "{} asks its user something, to be answered in its window, so the message was not entered. It shows:\n{}",
+                    agent.about().name,
+                    screen.end()
+                ));
+            }
+            Ok(())
         };
-        let screen = self.look()?;
-        if screen.asks() {
-            return asks(&screen);
-        }
+        free(false)?;
         self.ask(
-            &json!({"cmd": "send", "paste": text, "quiet_ms": 100, "timeout_ms": 400}),
+            &json!({"cmd": "send", "paste": entry, "quiet_ms": 100, "timeout_ms": 400}),
             ANSWER,
         )?;
-        // Now the row holds the message, which may look like options itself.
-        let screen = self.look()?;
-        if screen.titled_so() {
-            return asks(&screen);
-        }
+        free(true)?;
         self.press("\\r")
     }
 
