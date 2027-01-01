@@ -132,7 +132,8 @@ fn lock(threads: &Mutex<Vec<Thread>>) -> MutexGuard<'_, Vec<Thread>> {
 
 /// The number of the terminal a hook speaks of, and what it says, whole; nothing if it is not JSON.
 fn said(hook: &UnixStream) -> Option<(usize, Value)> {
-    hook.set_read_timeout(Some(TELL)).ok()?;
+    // macOS refuses that once the other end has closed, and nothing is waited for then.
+    let _ = hook.set_read_timeout(Some(TELL));
     let mut said = String::new();
     hook.take(SAID_MAX).read_to_string(&mut said).ok()?;
     let (number, said) = said.split_once('\n')?;

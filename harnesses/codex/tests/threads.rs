@@ -186,9 +186,10 @@ fn a_halt_ends_what_codex_left_running_and_a_message_goes_on_with_the_thread() {
     assert!(view(&s.wait()).ends_with("Echo again"));
 }
 
-/// A command that Codex leaves running, and that no hangup ends; `beat` changes for as long as it runs.
-const BEAT: &str =
-    "setsid sh -c 'while :; do date +%s%N >beat; sleep 0.05; done' >/dev/null 2>&1 &";
+/// A command that Codex leaves running, and that no hangup ends; `beat` grows for as long as it runs. macOS has no program
+/// `setsid`.
+const BEAT: &str = "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \
+                    sh -c 'while :; do echo >>beat; sleep 0.05; done' >/dev/null 2>&1 &";
 
 impl Session {
     /// The pid of what runs under this session with `mark` in its command line.
