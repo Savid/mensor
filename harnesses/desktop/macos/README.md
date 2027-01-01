@@ -91,8 +91,8 @@ can start a terminal and run commands.
 
   The program that asks is in `system_panel`, if it is one of those known here,
   and `human_action_required` says that a password or a finger may be wanted. In
-  System Settings it says so only once a password field has the focus, so not
-  when a finger alone is asked for. System Settings is not in `system_panel`, and
+  System Settings it says so only while a sheet has a password field, so not when
+  a finger alone is asked for. System Settings is not in `system_panel`, and
   neither are notifications: they are not in `state` or `look` either, and only a
   click in a screenshot reaches them.
 - **Windows.** `state` lists windows apart from `running_apps`, which may have

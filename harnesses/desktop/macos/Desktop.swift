@@ -401,9 +401,22 @@ final class Desktop {
     }
 
     /// System Settings asks for one in a sheet of its own, which no other program's window tells of.
+    /// The field for it need not have the focus.
     private var settingsWantPassword: Bool {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
-            && focusedElement().flatMap(subroleOf) == kAXSecureTextFieldSubrole
+        guard AXIsProcessTrusted(), let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier == "com.apple.systempreferences",
+              let window = element(AXUIElementCreateApplication(front.processIdentifier), kAXFocusedWindowAttribute)
+        else { return false }
+        let end = min(requestDeadline, .now + .milliseconds(300))
+        let inside = roleOf(window) == kAXSheetRole ? window : try? sheet(in: window, until: end)
+        var pending = inside.map { [$0] } ?? []
+        var remaining = 200
+        while remaining > 0, ContinuousClock.now < end, let node = pending.popLast() {
+            remaining -= 1
+            if subroleOf(node) == kAXSecureTextFieldSubrole { return true }
+            pending += attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        }
+        return false
     }
 
     // From macOS 27.3 on, Accessibility is for assistive programs, and others are listed under the first name.
