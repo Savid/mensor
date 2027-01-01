@@ -3,18 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::codex::{self, Codex};
+use crate::codex::Codex;
 use crate::questions::{Answer, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
 
-/// Every agent, and its name in a request.
+/// Every agent.
 pub(crate) const AGENTS: [&dyn Agent; 1] = [&Codex];
-pub(crate) const NAMES: [&str; 1] = [codex::ABOUT.name];
+/// The name of each in a request.
+pub(crate) static NAMES: LazyLock<Vec<&str>> =
+    LazyLock::new(|| AGENTS.iter().map(|agent| agent.about().name).collect());
 
 /// The agent of that name.
 pub(crate) fn named(name: &str) -> Option<&'static dyn Agent> {
@@ -218,12 +221,5 @@ mod tests {
         let options = about.options(&["model=a=b", "effort=low"]).unwrap();
         assert_eq!(options["model"], "a=b");
         assert_eq!(options["effort"], "low");
-    }
-
-    #[test]
-    fn every_agent_has_a_name_of_its_own() {
-        for (agent, name) in AGENTS.into_iter().zip(NAMES) {
-            assert_eq!(named(name).unwrap().about().name, agent.about().name);
-        }
     }
 }

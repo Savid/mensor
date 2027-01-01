@@ -23,8 +23,8 @@ const HOOKS: [(&str, &str); 6] = [
 /// How long Codex waits for a hook at most, in seconds, and for one that is held, past the time for an answer.
 const HOOK_S: u64 = 5;
 const HELD_S: u64 = 60;
-/// Its tool to ask its user.
-const ASK: &str = "request_user_input";
+/// Its tools to ask its user: one that the call waits for, and one whose answer Codex would hand over later, as a message.
+const ASK: [&str; 2] = ["request_user_input", "request_user_input_async"];
 /// The tool of Codex's window that starts a thread beside this one, in the same Codex.
 const THREAD: &str = "mcp__codex_tui__create_thread";
 /// Its question about hooks that its user has not reviewed.
@@ -177,7 +177,7 @@ impl Agent for Codex {
     fn deliver(&self, said: &Value, answer: &Answer) -> String {
         let why = match answer {
             Ok(answers) => {
-                let asked = asks(ASK, &said["tool_input"]).unwrap_or_default();
+                let asked = asks(ASK[0], &said["tool_input"]).unwrap_or_default();
                 let answers = asked.iter().zip(answers);
                 let answers = answers.map(|(asked, answer)| format!("\n{} {answer}", asked.text));
                 format!(
@@ -247,9 +247,13 @@ fn options(text: &str) -> bool {
 
 /// What a call of `tool` asks the user, if it does.
 fn asks(tool: &str, input: &Value) -> Option<Vec<Question>> {
-    let asked = input["questions"].as_array().filter(|_| is(tool, ASK))?;
+    let asked = input["questions"]
+        .as_array()
+        .filter(|_| ASK.iter().any(|name| is(tool, name)))?;
     let choice = |option: &Value| Choice {
-        label: text(option, "label").unwrap_or_default(),
+        label: text(option, "label")
+            .or(option.as_str().map(str::to_owned))
+            .unwrap_or_default(),
         about: text(option, "description").unwrap_or_default(),
     };
     let asked = asked.iter().map(|asked| {
@@ -261,7 +265,9 @@ fn asks(tool: &str, input: &Value) -> Option<Vec<Question>> {
             } else {
                 Kind::Choice
             },
-            text: text(asked, "question").unwrap_or_default(),
+            text: text(asked, "question")
+                .or(text(asked, "title"))
+                .unwrap_or_default(),
             choices,
         }
     });

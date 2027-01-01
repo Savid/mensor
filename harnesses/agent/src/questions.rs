@@ -51,8 +51,6 @@ pub(crate) struct Open {
     until: Instant,
     /// The same in Unix time.
     until_ms: u128,
-    /// The caller has been given it.
-    pub(crate) told: bool,
     hook: Arc<UnixStream>,
 }
 
@@ -120,7 +118,6 @@ impl Questions {
             questions,
             until: now + self.most,
             until_ms: (clock.unwrap_or_default() + self.most).as_millis(),
-            told: false,
             hook: Arc::new(hook),
         });
         &self.open[at]

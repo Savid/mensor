@@ -344,20 +344,6 @@ impl Thread {
         closed
     }
 
-    /// What the caller was given of it: how its turn ended, and which questions.
-    pub(crate) fn given(&self) -> (bool, Vec<String>) {
-        let told = self.questions.open.iter().filter(|open| open.told);
-        (self.told, told.map(|open| open.id.clone()).collect())
-    }
-
-    /// Takes it that the caller was given no more than that.
-    pub(crate) fn take_back(&mut self, (told, questions): &(bool, Vec<String>)) {
-        self.told &= told;
-        for open in &mut self.questions.open {
-            open.told &= questions.contains(&open.id);
-        }
-    }
-
     fn closed(&mut self, open: &Open, answer: &Answer) {
         let mut entry = json!({"kind": "question", "question": open.id});
         match answer {

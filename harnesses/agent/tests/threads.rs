@@ -84,12 +84,17 @@ impl Session {
     }
 
     fn start(&self, prompt: &str) -> Value {
-        let started = self.ask(
-            "thread_start",
-            json!({"agent": "codex", "prompt": prompt, "folder": self.folder(), "options": ["model=gpt-x", "effort=low"]}),
-        );
+        let started = self.try_start(prompt);
+        assert_eq!(reason(&started), "done", "{started}");
         let _ = self.thread.set(started["facts"]["thread"].clone());
         started
+    }
+
+    fn try_start(&self, prompt: &str) -> Value {
+        self.ask(
+            "thread_start",
+            json!({"agent": "codex", "prompt": prompt, "folder": self.folder(), "options": ["model=gpt-x", "effort=low"]}),
+        )
     }
 
     fn send(&self, text: &str) -> Value {
@@ -424,6 +429,24 @@ fn an_answer_whose_caller_has_gone_is_given_to_the_next() {
     assert!(view(&done).ends_with("two"), "{done}");
 }
 
+/// As on a busy machine.
+#[test]
+fn a_look_that_fails_as_an_agent_starts_is_taken_again() {
+    let s = Session::linked();
+    let (program, asked) = (
+        Path::new(BIN).with_file_name("tty-harness"),
+        s.dir.path().join("asked"),
+    );
+    // The first request starts the agent, and the second is the first look.
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) echo >>'{0}'; [ $(wc -l <'{0}') -eq 2 ] && exit 1;; esac\nexec '{1}' \"$@\"\n",
+        asked.display(),
+        program.display()
+    ));
+    s.start("Echo x");
+    assert!(view(&s.wait()).ends_with("Echo x"));
+}
+
 /// It would work with all its user's rights, and nobody would have its id.
 #[test]
 fn a_start_whose_caller_has_gone_leaves_nothing_at_work() {
@@ -550,7 +573,7 @@ fn many_threads_run_at_once_and_none_of_their_answers_is_lost() {
 #[test]
 fn a_halt_ends_helpers() {
     let s = Session::new();
-    s.start("Delegate");
+    s.start("Delegate 60");
     s.until_helpers_work();
     s.halt();
     let read = s.read();
@@ -622,6 +645,19 @@ impl Session {
         (open["question"].clone(), open)
     }
 
+    /// What a wait tells once nothing is asked any more: until then each tells of the question.
+    fn past_question(&self) -> Value {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let told = self.wait();
+            if state(&told) != "asks" {
+                return told;
+            }
+            assert!(Instant::now() < until, "{told}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn answer(&self, question: &Value, answers: &[&str]) -> Value {
         self.ask(
             "thread_answer",
@@ -631,7 +667,7 @@ impl Session {
 }
 
 #[test]
-fn a_question_is_told_once_and_its_answer_reaches_who_asked() {
+fn a_question_ends_every_wait_and_its_answer_reaches_who_asked() {
     let s = Session::new();
     s.start("Ask");
     let (id, asked) = s.asked();
@@ -641,9 +677,7 @@ fn a_question_is_told_once_and_its_answer_reaches_who_asked() {
         asked["asks"],
         json!([{"kind": "choice", "text": "Which color?", "choices": choices}, {"kind": "text", "text": "And why?"}])
     );
-    let again = s.wait_ms(1000);
-    assert_eq!(reason(&again), "bound", "{again}");
-    assert_eq!(again["facts"]["threads"][0]["questions"][0]["question"], id);
+    assert_eq!(s.asked().0, id);
     // A message is no answer, and one answer too few is none.
     let sent = s.send("blue");
     assert_eq!(reason(&sent), "refused", "{sent}");
@@ -690,7 +724,7 @@ fn a_question_that_nobody_answers_in_time_is_let_go() {
     s.policy = json!({"answer_s": 2}).to_string();
     s.start("Ask");
     let (id, _) = s.asked();
-    let done = s.wait();
+    let done = s.past_question();
     assert!(
         view(&done).contains("nobody answered it within 2 s"),
         "{done}"
@@ -705,7 +739,7 @@ fn a_question_ends_with_who_asked_it() {
     let s = Session::new();
     s.start("Esc");
     let (id, _) = s.asked();
-    assert_eq!(state(&s.wait()), "error");
+    assert_eq!(state(&s.past_question()), "error");
     let late = s.answer(&id, &["red"]);
     assert!(detail(&late).ends_with("not asked any more"), "{late}");
     s.send("Ask");
@@ -757,25 +791,10 @@ fn an_agent_says_what_it_takes_and_nothing_else_is_passed_on() {
 }
 
 #[test]
-fn a_policy_says_who_works_and_where() {
+fn a_policy_names_agents_there_are() {
     let mut s = Session::new();
-    let allowed = s.folder().join("allowed");
-    std::fs::create_dir_all(allowed.join("within")).unwrap();
-    std::os::unix::fs::symlink(s.folder(), allowed.join("out")).unwrap();
-    s.policy = json!({"agents": ["codex"], "folders": [allowed]}).to_string();
-    for (folder, may) in [
-        ("allowed/within", true),
-        ("allowed/out", false),
-        ("", false),
-    ] {
-        let request =
-            json!({"agent": "codex", "prompt": "Echo x", "folder": s.folder().join(folder)});
-        let started = s.ask("thread_start", request);
-        assert_eq!(reason(&started) == "done", may, "{folder}: {started}");
-    }
-    let mut other = Session::new();
-    other.policy = json!({"agents": ["another"]}).to_string();
-    assert!(detail(&other.ask("agents", json!({}))).contains("another"));
+    s.policy = json!({"agents": ["another"]}).to_string();
+    assert!(detail(&s.ask("agents", json!({}))).contains("another"));
 }
 
 #[test]
@@ -800,7 +819,7 @@ fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() 
     assert_eq!(started["facts"]["hooks_left_out"], true, "{started}");
     assert!(view(&s.wait()).ends_with("Echo x"));
     let s = Session::with(&[("FAKE_QUESTION", "1")]);
-    let asked = s.start("Echo x");
+    let asked = s.try_start("Echo x");
     assert_eq!(reason(&asked), "error", "{asked}");
     assert!(detail(&asked).contains("1. Sign in") && detail(&asked).ends_with("it was ended"));
 }
@@ -810,7 +829,7 @@ fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() 
 fn a_message_that_codex_takes_as_a_command_is_refused() {
     let s = Session::new();
     for text in ["!touch made", "  /quit"] {
-        assert_eq!(reason(&s.start(text)), "refused");
+        assert_eq!(reason(&s.try_start(text)), "refused");
     }
 }
 
@@ -836,7 +855,7 @@ fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() 
 #[test]
 fn codex_that_cannot_be_followed_is_ended() {
     let mute = Session::with(&[("FAKE_HOOKS", "none")]);
-    let reply = mute.start("Echo x");
+    let reply = mute.try_start("Echo x");
     assert_eq!(reason(&reply), "error");
     assert!(
         detail(&reply).contains("none of this harness's hooks")

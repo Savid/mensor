@@ -159,7 +159,8 @@ impl Terminal {
             ANSWER,
         )?;
         free(true)?;
-        self.press("\\r")?;
+        self.press("\\r")
+            .map_err(|why| format!("{why}, so the message may have been taken or not"))?;
         *draft = None;
         Ok(())
     }

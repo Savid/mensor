@@ -124,7 +124,7 @@ def agent(prompt):
         who = helper("/root/one")
 
         def work():
-            time.sleep(2)
+            time.sleep(int(rest or 2))
             tool("true", **who)
             report(who, "SUB")
 

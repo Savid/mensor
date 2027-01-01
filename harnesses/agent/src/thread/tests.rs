@@ -456,24 +456,25 @@ fn a_question_waits_until_its_time_is_up_or_its_turn_is_over() {
     assert_eq!(t.thread.word(), "working");
 }
 
-/// As when the one that waited for it has gone.
+/// Codex has two tools for it, in all modes or in some, and words their questions otherwise.
 #[test]
-fn what_was_given_to_nobody_is_given_again() {
+fn a_question_is_one_whichever_tool_asks_it() {
     let mut t = Told::new();
-    let asks = json!({"questions": [{"question": "Which?"}]});
-    t.begin("request_user_input", &asks, &json!({}));
-    t.thread.questions.open[0].told = true;
-    let given = t.thread.given();
-    t.begin("request_user_input", &asks, &json!({}));
-    t.thread.questions.open[1].told = true;
-    t.thread.told = true;
-    t.thread.take_back(&given);
-    let told: Vec<_> = t
+    let asks =
+        json!({"questions": [{"title": "Which?", "options": ["red", "blue"]}, {"title": "Why?"}]});
+    t.begin("request_user_input_async", &asks, &json!({}));
+    let asked = t.thread.questions.open[0].facts();
+    assert_eq!(
+        asked["asks"],
+        json!([
+            {"kind": "choice", "text": "Which?", "choices": [{"label": "red"}, {"label": "blue"}]},
+            {"kind": "text", "text": "Why?"},
+        ])
+    );
+    let answer = Ok(vec!["blue".to_owned(), "calm".to_owned()]);
+    let delivered = t
         .thread
-        .questions
-        .open
-        .iter()
-        .map(|open| open.told)
-        .collect();
-    assert_eq!((t.thread.told, told), (false, vec![true, false]));
+        .agent
+        .deliver(&json!({"tool_input": asks}), &answer);
+    assert!(delivered.contains(r"Which? blue\nWhy? calm"), "{delivered}");
 }

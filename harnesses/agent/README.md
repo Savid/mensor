@@ -65,12 +65,11 @@ Whoever starts the session gives it once, as `--policy` JSON:
 | Value | |
 |---|---|
 | `agents` | The agents that threads may be of. Without it, all that there are. |
-| `folders` | The folders that a thread may start in, or in one within, whatever links lead there. Without it, any. It is no wall: once started, an agent can do all that its user can, anywhere. |
 | `answer_s` | How long a question waits for its answer, in seconds, a day at most. Without it, an hour. |
 
 ## Questions
 
-What a thread or a helper under it asks with `request_user_input` comes with the next `thread_wait`, once, and with each
+What a thread or a helper under it asks its user comes with each `thread_wait`, which it ends at once, and each
 `thread_read` until it is answered: its id as `question`, until when it waits (`until_ms`, Unix time), the `helper` if
 one asks, and what it `asks`. Each of those has a `kind`, `choice` or `text`, its `text`, and its `choices`, each with a
 `label` and `about`. An answer is a label, or any words.
@@ -79,9 +78,10 @@ Whoever asks waits meanwhile, and the thread takes no message: one is no answer.
 [policy](#policy) says. One that is not answered by then, or whose thread is halted, or whose harness is gone, is
 refused with that reason. No answer is ever taken for a yes.
 
-Codex lets its model ask only in plan mode, unless the user's settings have `features.default_mode_request_user_input`.
-Its hooks cannot answer that tool, so the harness's refuses the call and gives the answer as the reason, which the model
-reads.
+Codex's model asks with `request_user_input_async` in any mode, if it is one that has that tool, and with
+`request_user_input` in plan mode, or if the user's settings have `features.default_mode_request_user_input`. Its hooks
+cannot answer either, so the harness's refuses the call and gives the answer as the reason, which the model reads. With
+the first, Codex itself would go on and take the answer later as a message. Here its model waits for that one too.
 
 Whatever else Codex asks, such as to log in to a server, only its window shows. A wait then ends with that as `window` in
 `facts`, and it can only be answered there, in `terminal`. Nothing is typed until then, as Enter would answer it.
@@ -113,8 +113,7 @@ with `stop`, which removes it. It holds what Codex runs hooks for, which is not 
   no check for updates, and the effort if given.
 - **The folder.** Codex would ask whether to trust a repository it does not know. The harness says so for the folder it
   is given and no other, so its `AGENTS.md` and `.codex` settings count at once. Of a repository around it only the
-  `AGENTS.md` do. Those settings can start programs: allow only folders you trust, with `folders` in the
-  [policy](#policy).
+  `AGENTS.md` do. Those settings can start programs: start threads only in folders you trust.
 - **Hooks.** Codex runs a hook only if its settings trust its hash. For its own the harness gives that hash at each
   start, made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`agent-harness hook SOCKET NUMBER
   AGENT`): it tells the daemon and lets Codex go on, whether or not the daemon hears. Only at a question it waits. If no
