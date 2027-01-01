@@ -480,9 +480,9 @@ fn exchange(
     }
 }
 
-/// `stop`: asks the daemon to end and waits up to the request's `timeout` for it to go; past that, kills its
-/// process group if its record checks out. Prints the outcome and exits 0 once no daemon remains and nothing that it
-/// started, 1 when it cannot make sure.
+/// `stop`: asks the daemon to end and waits up to the request's `timeout` for it to go; past that, kills that one
+/// process if its record checks out, and its keeper ends the rest. Prints the outcome and exits 0 once no daemon remains
+/// and nothing that it started, 1 when it cannot make sure.
 fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
     let started = Instant::now();
     let timeout = request
