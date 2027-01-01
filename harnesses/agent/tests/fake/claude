@@ -119,9 +119,9 @@ def start(task):
     return who
 
 
-def wake(who, status):
+def wake(who, status, what="Agent \"a helper\""):
     with lock:
-        typed.append(f"<task-notification>\n<task-id>{who['agent_id']}</task-id>\n<status>{status}</status>\n</task-notification>")
+        typed.append(f"<task-notification>\n<task-id>{who['agent_id']}</task-id>\n<status>{status}</status>\n<summary>{what} {status}</summary>\n</task-notification>")
         lock.notify_all()
 
 
@@ -144,7 +144,7 @@ def later(command, id):
     """Has a command go on once the turn is over, and wake it when that is over."""
     subprocess.run(command, shell=True, capture_output=True)
     tasks.pop(id)
-    wake({"agent_id": id}, "completed")
+    wake({"agent_id": id}, "completed", "Background command \"Run it\"")
 
 
 def agent(prompt):

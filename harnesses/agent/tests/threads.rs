@@ -273,6 +273,9 @@ fn codex_killed_from_outside_takes_its_commands_along_and_the_thread_goes_on() {
     kill(&s.pid("codex --dangerously"));
     let failed = s.wait();
     assert_eq!(state(&failed), "error", "{failed}");
+    // Without its window, where what it worked with may stand.
+    let error = &failed["facts"]["threads"][0]["error"];
+    assert_eq!(error, "Codex ended before its work did");
     assert!(!s.beats());
     // Between turns, the next message finds out.
     s.send("Echo one");
@@ -1165,7 +1168,7 @@ fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() 
     assert_eq!(reason(&failed), "changed", "{failed}");
     assert_eq!(state(&failed), "error");
     assert_eq!(reason(&s.read()), "changed");
-    assert!(view(&failed).contains("cannot be reached"));
+    assert!(view(&failed).contains("without an answer"));
     s.send("Window");
     let asks = s.wait();
     assert_eq!(reason(&asks), "changed");

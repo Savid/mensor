@@ -995,7 +995,8 @@ impl Agents {
         let screen = terminal.look()?;
         if !screen.running {
             let name = self.desk.threads()[at].agent.about().title;
-            let why = format!("{name} ended before its work did:\n{}", screen.end());
+            // Not with its window, for the same reason as in `Thread::seen`.
+            let why = format!("{name} ended before its work did");
             self.end(at, Some(why))?;
             return Ok(());
         }
