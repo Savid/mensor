@@ -34,6 +34,7 @@ private = backend == "mutter-test"
 readonly = policy.get("read_only", False)
 images = not (allowed or policy.get("no_images"))
 moving = policy.get("moving_screen", False)
+files = policy.get("file_urls", False)
 direct = backend in ("hyprland", "sway")
 managed = direct or backend == "x11"
 local_capture = managed or private
@@ -96,7 +97,7 @@ def accessibility():
         except ValueError as e:  # GI's word for a typelib that is not installed.
             raise RuntimeError(str(e)) from None
         tree = module["Accessibility"](headless=headless, foreground=foreground,
-                                                      page_text=images)
+                                                      page_text=images, files=files)
     return tree
 
 
@@ -683,7 +684,7 @@ def action_result(facts, capture):
 
 def navigate(args):
     entries = applications()
-    request = targets["navigate"](entries, args, default_handler, wanted)
+    request = targets["navigate"](entries, args, default_handler, wanted, files)
     reset()
     facts = dict(request, sent="navigate", navigation="submitted")
     # Submission is irreversible. A slow browser or an unavailable accessibility

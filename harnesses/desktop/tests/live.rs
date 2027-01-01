@@ -305,7 +305,10 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     );
     drop(line);
     step("a link in Safari works", &|| {
-        a_link_in_safari_works(&harness);
+        a_link_in_safari_works(&harness, &site());
+    });
+    step("with file_urls so does one in a file", &|| {
+        with_file_urls_a_file_opens_in_a_browser_only(&harness);
     });
     assert!(failed.is_empty(), "failed steps: {failed:?}");
 }
@@ -595,6 +598,27 @@ fn launch_while(harness: &Harness, app: &str, act: impl FnOnce()) -> Value {
     reply
 }
 
+fn with_file_urls_a_file_opens_in_a_browser_only(harness: &Harness) {
+    let folder = harness.dir.path().join("a page");
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join("next.html"),
+        "<title>Next</title><h1>Arrived</h1>",
+    )
+    .unwrap();
+    let first = "<title>First</title><h1>First</h1><a href='next.html'>Onwards</a>";
+    fs::write(folder.join("first.html"), first).unwrap();
+    let url = format!("file://{}/first.html", folder.display()).replace(' ', "%20");
+    let refused = harness.run(&["navigate", "--app", "com.apple.Safari", &url]);
+    assert_eq!(refused["stopped"]["reason"], "refused");
+    let harness = harness.with("file_urls");
+    let settings = "com.apple.systempreferences";
+    let refused = harness.run(&["navigate", "--app", settings, &url]);
+    let why = refused["stopped"]["detail"].as_str().unwrap();
+    assert!(why.contains("No permitted browser"), "{why}");
+    a_link_in_safari_works(&harness, &url);
+}
+
 /// Spaces, as a keyboard types them.
 fn type_spaces() {
     ask_macos(
@@ -605,8 +629,8 @@ fn type_spaces() {
 }
 
 /// A page's controls can be of another process than the browser, whose window they are in.
-fn a_link_in_safari_works(harness: &Harness) {
-    harness.run(&["navigate", "--app", "com.apple.Safari", &site()]);
+fn a_link_in_safari_works(harness: &Harness, site: &str) {
+    harness.run(&["navigate", "--app", "com.apple.Safari", site]);
     let began = Instant::now();
     // Until the page has settled, its link can be refused for that.
     loop {

@@ -105,11 +105,11 @@ can start a terminal and run commands.
   `close` presses the window's own close button and leaves a save sheet open. Two
   windows of one application with the same bounds cannot be told apart, and are
   refused.
-- **Pages.** `browser_state` reads one HTTP(S) page: headings, text and up to 64
-  links, without the query and fragment of its URL. It does not list buttons and
-  fields. Only a link that is exposed at one of five points can be activated.
-  An open dialog answers `dialog_present` with no links; `look` shows its
-  controls.
+- **Pages.** `browser_state` reads one HTTP(S) page, or with `file_urls` a file of
+  this Mac: headings, text and up to 64 links, without the query and fragment of
+  its URL. It does not list buttons and fields. Only a link that is exposed at one
+  of five points can be activated. An open dialog answers `dialog_present` with no
+  links; `look` shows its controls.
 - **Displays.** Only the main one is seen, and coordinates are of it. Keys are
   refused while the focused window is wholly on another.
 - **Not a person's input.** A program can tell that a person took over: what the

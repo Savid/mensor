@@ -51,6 +51,10 @@ pub(super) fn policy() -> Spec {
         "moving_screen",
         "Input also goes out where the picture it was meant for has changed, and then says target_changed. What is checked is the window, its place and what has the keyboard. Without it, nothing that moves, such as a video or a game, takes input, but with it a click can land on what has moved under it, or on Sway and through the portal on a notification that came there, and Return answers what is there by then.",
     ))
+    .field(Field::flag(
+        "file_urls",
+        "navigate also opens files of this computer, in a browser. Whoever steers this can then read any file that the browser may, and so can a page that talks it into that.",
+    ))
     .field(Field::texts(
         "allow",
         "Linux only. Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
@@ -233,7 +237,7 @@ fn navigate() -> Spec {
         "navigate",
         "Open a URL in the requested browser. This launches it if needed. Each call submits one navigation request.",
     )
-    .field(Field::line("url", "Web URL or domain (defaults to HTTPS).", 1, 4096).required())
+    .field(Field::line("url", "Web URL or domain (defaults to HTTPS), or file:///… if the policy has file_urls.", 1, 4096).required())
     .field(Field::line(
         "app",
         "Browser web handler ID from apps, e.g. firefox.desktop, or 'default' for the system handler.",
