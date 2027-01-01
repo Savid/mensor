@@ -146,14 +146,14 @@ class WaylandTest(unittest.TestCase):
     def test_unknown_chord_key_sends_no_modifier(self):
         dev, sent = self.device()
         with self.assertRaisesRegex(ValueError, "unknown key"):
-            dev.chord(["Super_L", "UnknownKey"], Mock())
+            dev.chord(["Super_L", "UnknownKey"], target=None, verify=Mock())
         self.assertEqual(sent, [])
 
     def test_chord_error_after_modifier_reports_uncertain_delivery_and_releases_it(self):
         dev = Wayland(private=True)
         dev._send = Mock(side_effect=[None, RuntimeError(), None, None])
         with self.assertRaisesRegex(RuntimeError, "partially sent"):
-            dev.chord(["Control_L", "a"], Mock())
+            dev.chord(["Control_L", "a"], target=None, verify=Mock())
         first = dev._send.call_args_list[0].args
         dev._send.assert_called_with("KeyboardKeysym", first[1], False)
 
@@ -163,7 +163,7 @@ class WaylandTest(unittest.TestCase):
         tap = lambda *keys: [(key, True) for key in keys] + [(key, False) for key in reversed(keys)]
         self.assertEqual(sent, tap("a") + tap("Shift_L", "b") + tap("Shift_L", "1") + tap("Return"))
         sent.clear()
-        dev.chord(["Control_L", "plus"], Mock())
+        dev.chord(["Control_L", "plus"], target=None, verify=Mock())
         self.assertEqual(sent, tap("Control_L", "Shift_L", "equal"))
 
     def test_insert_checks_after_every_batch_and_the_last_character(self):
@@ -254,11 +254,11 @@ class WaylandTest(unittest.TestCase):
             verify = Mock()
             with self.subTest(layouts=layouts), display, sources:
                 if sends:
-                    dev.chord([key], verify)
+                    dev.chord([key], target=None, verify=verify)
                     self.assertEqual(sent, [(key, True), (key, False)])
                 else:
                     with self.assertRaisesRegex(ValueError, "layouts"):
-                        dev.chord([key], verify)
+                        dev.chord([key], target=None, verify=verify)
                     self.assertEqual(sent, [])
 
     def test_the_last_look_comes_after_the_keys_are_known_and_right_before_they_go(self):
@@ -270,7 +270,7 @@ class WaylandTest(unittest.TestCase):
             order.append("strokes")
             return strokes(symbols)
 
-        for act in (lambda dev: dev.chord(["Control_L", "a"], look),
+        for act in (lambda dev: dev.chord(["Control_L", "a"], target=None, verify=look),
                     lambda dev: dev.insert("a", foreground={"window": "w"}, validate=look)):
             order.clear()
             dev, _ = self.device()
@@ -280,7 +280,7 @@ class WaylandTest(unittest.TestCase):
             self.assertEqual(order[:3], ["strokes", "look", "key"])
         dev, sent = self.device()
         with self.assertRaisesRegex(ValueError, "moved"):
-            dev.chord(["a"], Mock(side_effect=ValueError("moved")))
+            dev.chord(["a"], target=None, verify=Mock(side_effect=ValueError("moved")))
         self.assertEqual(sent, [])
 
     def test_caps_lock_in_the_middle_of_a_line_stops_it(self):
@@ -448,7 +448,7 @@ class WaylandTest(unittest.TestCase):
                 backend.move(1280, 0)
             backend.button("left", True)
             backend.button("left", False)
-            backend.chord(["a"], Mock())
+            backend.chord(["a"], target=None, verify=Mock())
             backend.scroll(0, -1)
         node, events = self.session(Wayland(), check)
         self.assertEqual([e[0] for e in events[:5]],

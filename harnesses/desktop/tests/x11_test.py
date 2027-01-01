@@ -148,11 +148,11 @@ class X11Test(unittest.TestCase):
 
     def test_chord_checks_actual_input_focus(self):
         target = self.backend.active()["id"]
-        self.backend.chord(["Control_L", "a"], target=target)
+        self.backend.chord(["Control_L", "a"], target=target, verify=Mock())
         self.assertEqual(len([e for e in self.events() if e.type == X.KeyPress]), 2)
         self.backend._focused = lambda: self.window.id + 1
         with self.assertRaisesRegex(ValueError, "focused X11 client"):
-            self.backend.chord(["Control_L", "a"], target=target)
+            self.backend.chord(["Control_L", "a"], target=target, verify=Mock())
         self.assertFalse(self.events())
 
     def test_chord_rejects_a_different_active_client(self):
@@ -161,7 +161,7 @@ class X11Test(unittest.TestCase):
         other.set_input_focus(X.RevertToParent, X.CurrentTime)
         self.d.sync()
         with self.assertRaisesRegex(ValueError, "focus changed"):
-            self.backend.chord(["Return"], target=target)
+            self.backend.chord(["Return"], target=target, verify=Mock())
         self.assertFalse(self.events())
 
     def test_a_session_releases_what_a_dead_one_was_pressing(self):
@@ -187,19 +187,19 @@ class X11Test(unittest.TestCase):
     def test_keys_wait_for_the_layout_they_were_looked_up_in(self):
         with patch.object(type(self.backend.root), "query_pointer", return_value=Mock(mask=1 << 13)):
             with self.assertRaisesRegex(ValueError, "keyboard layout"):
-                self.backend.chord(["a"], target=self.backend.active()["id"])
+                self.backend.chord(["a"], target=self.backend.active()["id"], verify=Mock())
         self.assertFalse(self.events())
 
     def test_unavailable_chord_key_sends_no_modifier(self):
         target = self.backend.active()["id"]
         with self.assertRaisesRegex(ValueError, "not on this keyboard"):
-            self.backend.chord(["Super_L", "UnknownKey"], target=target)
+            self.backend.chord(["Super_L", "UnknownKey"], target=target, verify=Mock())
         self.assertFalse(self.events())
 
     def test_a_shifted_symbol_is_sent_with_shift_named_or_not(self):
         target = self.backend.active()["id"]
         for keys in (["Shift_L", "exclam"], ["exclam"]):
-            self.backend.chord(keys, target=target)
+            self.backend.chord(keys, target=target, verify=Mock())
             pressed = [event for event in self.events() if event.type == X.KeyPress]
             self.assertEqual(len(pressed), 2)
             self.assertTrue(pressed[1].state & X.ShiftMask)
@@ -209,7 +209,7 @@ class X11Test(unittest.TestCase):
         target = self.backend.active()["id"]
         self.backend._keyboard_target = iter([target, "different"]).__next__
         with self.assertRaisesRegex(RuntimeError, "partially sent"):
-            self.backend.chord(["Control_L", "a"], target=target)
+            self.backend.chord(["Control_L", "a"], target=target, verify=Mock())
         self.assertEqual([e.type for e in self.events() if e.type != X.MappingNotify],
                          [X.KeyPress, X.KeyRelease])
         self.assertFalse(self.backend.held)

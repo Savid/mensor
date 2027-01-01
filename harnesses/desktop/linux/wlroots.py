@@ -118,7 +118,11 @@ class _Direct:
     def same_layers(before, now, _points):
         return before == now
 
-    def chord(self, keys):
+    def chord(self, keys, *, target, verify):
+        verify()
+        self._tap(keys)
+
+    def _tap(self, keys):
         modifiers = {"Control_L": "ctrl", "Shift_L": "shift", "Alt_L": "alt", "Super_L": "logo"}
         if len(keys) == 2 and keys[0] == "Shift_L" and len(keys[1]) == 1:
             # wtype's keymap has no second level to shift to. As text it types the capital.
@@ -163,7 +167,7 @@ class _Direct:
         def paste():
             check_focus()
             try:
-                self.chord(["Control_L", "v"])
+                self._tap(["Control_L", "v"])
             except RuntimeError:
                 raise RuntimeError("paste unconfirmed") from None
 
@@ -194,7 +198,7 @@ class _Direct:
                     raise RuntimeError("text sent, Return withheld after a focus change or timeout. "
                                        "Inspect the screen before continuing") from None
                 try:
-                    self.chord(["Return"])
+                    self._tap(["Return"])
                 except Exception:
                     raise RuntimeError("text sent, Return unconfirmed. Inspect the screen before continuing") from None
 
