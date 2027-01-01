@@ -126,18 +126,18 @@ const SHOWN: &str = "function () {
 /// All that the field holds, a password too, which a key would change in the document, or the element, it is run on: none
 /// if that has no focus in a field. Given "line", only if Enter would put a new line in it; given "number", only if it is
 /// one, which the wheel may count up or down; given "empty", what it holds once it was emptied, if it is an input. Gives
-/// the element itself when that is a frame, or may keep what has the focus in a closed shadow root.
+/// the element when that is a frame, or may keep what has the focus in a closed shadow root, but not given "itself".
 const EDITED: &str = "function (given) {
-    const focus = this.getRootNode().activeElement;
-    let on = focus && this.contains(focus) ? focus : this;
+    const root = this.nodeType === 11, focus = this.getRootNode().activeElement;
+    let on = focus && this.contains(focus) ? focus : root ? this.host : this;
     while (on.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
     const field = ['input', 'textarea', 'select'].includes(on.localName);
     if (!field && !on.editContext) {
-        if (on.isContentEditable && on.localName !== 'iframe') {
-            while (on.parentElement?.isContentEditable) on = on.parentElement;
-            return given === 'number' ? '' : on.innerText;
-        }
-        return on.nodeType === 1 && !on.shadowRoot ? on : '';
+        const itself = given === 'itself' || on.shadowRoot || root && !focus;
+        if (on.nodeType === 1 && !itself) return on;
+        if (given === 'number' || !on.isContentEditable) return '';
+        while (on.parentElement?.isContentEditable) on = on.parentElement;
+        return on.innerText;
     }
     if (given === 'number' && on.type !== 'number' || given === 'line' && on.localName === 'input') return '';
     if (given === 'empty' && ['input', 'textarea'].includes(on.localName)) {
@@ -765,7 +765,7 @@ impl Session {
         watch: &mut Watch,
         tab: &Tab,
         target: Option<Ref>,
-        given: &str,
+        mut given: &str,
     ) -> Option<String> {
         let until = Instant::now() + READ_LATE;
         let left = || until.saturating_duration_since(Instant::now());
@@ -807,13 +807,13 @@ impl Session {
                 release(&session);
                 return Some(self.secrets.clean(done.result.value?.as_str()?));
             };
-            let inner = DescribeObject { object_id: &inner };
-            let inner = self.client.send_within(Some(&session), &inner, left());
-            let inner = inner.ok()?.node;
+            let described = DescribeObject { object_id: &inner };
+            let described = self.client.send_within(Some(&session), &described, left());
+            let described = described.ok()?.node;
             // Not the browser's own, as a video has.
-            let mut roots = inner.shadow_roots.iter();
+            let mut roots = described.shadow_roots.iter();
             let root = roots.find(|root| root.shadow_root_type != "user-agent");
-            object = if let Some(frame) = inner.frame_id {
+            object = if let Some(frame) = described.frame_id {
                 let state = self.shared.state();
                 let apart = state.frames.iter().find(|apart| apart.id == frame);
                 let apart = apart.map(|apart| apart.session.clone());
@@ -829,9 +829,12 @@ impl Session {
                     node: root.backend_node_id,
                 };
                 self.object(&session, root, left()).ok()?
-            } else {
+            } else if given == "number" {
                 release(&session);
                 return Some(String::new());
+            } else {
+                given = "itself";
+                inner
             };
         }
     }
