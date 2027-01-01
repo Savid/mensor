@@ -134,8 +134,9 @@ not count it.
 `thread_halt` stops a thread and all under it. Every 2 s it reads what works from the snapshot that
 [the live list](https://ampcode.com/api/external) opens with (`GET /user/threads/events`), and
 [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It ends once nothing has
-worked for 10 s, or at its deadline, when it names what may still work. The end of a session leaves its threads running,
-and spending credits, so halt them before `stop`.
+worked for 10 s, or at its deadline, when it names what may still work. If the first snapshot fails or takes more than
+3 s, the threads named are interrupted unseen. The end of a session leaves its threads running, and spending credits, so
+halt them before `stop`.
 
 These count as working too:
 
