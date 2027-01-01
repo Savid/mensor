@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use harness_kit::reply::clip;
+use harness_kit::reply::{cap, clip};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -432,22 +432,6 @@ fn whole(text: &str) -> String {
     cap(text, WHOLE).0
 }
 
-/// `text` within `max` characters: its start and its end, with how much was cut between them.
-pub(crate) fn cap(text: &str, max: usize) -> (String, bool) {
-    let total = text.chars().count();
-    if total <= max {
-        return (text.to_owned(), false);
-    }
-    let head = max / 4;
-    let tail = max - head;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(total - tail).collect();
-    (
-        format!("{start}\n[… {} characters cut …]\n{end}", total - max),
-        true,
-    )
-}
-
 fn plain(value: &Value) -> String {
     value
         .as_str()
@@ -456,10 +440,7 @@ fn plain(value: &Value) -> String {
 
 /// The end of `text`, which says more of how a command went than its start.
 fn end(text: &str) -> String {
-    let mut from = text.len().saturating_sub(CUT);
-    while !text.is_char_boundary(from) {
-        from += 1;
-    }
+    let from = text.ceil_char_boundary(text.len().saturating_sub(CUT));
     let cut = if from > 0 { "… " } else { "" };
     format!("{cut}{}", &text[from..])
 }

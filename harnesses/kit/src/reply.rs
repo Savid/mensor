@@ -168,6 +168,22 @@ pub fn clip(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// `text` within `max` characters: its start and its end, with how much was cut between them.
+pub fn cap(text: &str, max: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max {
+        return (text.to_owned(), false);
+    }
+    let head = max / 4;
+    let tail = max - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(total - tail).collect();
+    (
+        format!("{start}\n[… {} characters cut …]\n{end}", total - max),
+        true,
+    )
+}
+
 /// Most images one reply carries.
 pub const MEDIA_MAX: usize = 4;
 /// Most base64 bytes of each image.

@@ -17,7 +17,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
+use harness_kit::reply::cap;
+use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec, caller};
 use serde_json::{Value, json};
 
 use agent::{Agent, Shown, Skip};
@@ -26,7 +27,7 @@ use helpers::Helper;
 use hooks::Desk;
 use record::{Log, Record};
 use terminal::Terminal;
-use thread::{STEPS, State, Thread, cap};
+use thread::{STEPS, State, Thread};
 
 /// How long an agent may take until it waits for a prompt, and then to take one.
 const START: Duration = Duration::from_secs(40);

@@ -37,11 +37,8 @@ pub(crate) struct Screen {
 impl Screen {
     /// The end of what it shows.
     pub(crate) fn end(&self) -> &str {
-        let mut from = self.text.len().saturating_sub(SCREEN);
-        while !self.text.is_char_boundary(from) {
-            from += 1;
-        }
-        &self.text[from..]
+        let from = self.text.len().saturating_sub(SCREEN);
+        &self.text[self.text.ceil_char_boundary(from)..]
     }
 }
 
