@@ -10,13 +10,22 @@ use crate::snapshot::clean;
 /// What stands where a secret was.
 pub(crate) const BLANK: &str = "[secret]";
 
-/// How something may be written in a text: as it is, percent-encoded, or in JSON.
-#[derive(Clone, Copy, PartialEq)]
+/// How something may be written in a text.
+#[derive(Clone, Copy)]
 enum Written {
-    Plain,
-    Percent,
+    /// Percent-encoded this many times: as it is, if none.
+    Percent(u8),
     Json,
 }
+
+/// The ways one is looked for.
+const WAYS: [Written; 4] = [
+    Written::Percent(0),
+    Written::Percent(1),
+    // An address in another's query, as in `?next=`.
+    Written::Percent(2),
+    Written::Json,
+];
 
 /// What a secret looks like in one of its forms.
 #[derive(PartialEq)]
@@ -65,13 +74,12 @@ impl Secrets {
             return text;
         }
         let bytes = text.as_bytes();
-        let ways = [Written::Plain, Written::Percent, Written::Json];
         let mut out = String::new();
         let (mut from, mut at) = (0, 0);
         while at < bytes.len() {
             let ends = forms
                 .iter()
-                .flat_map(|form| ways.map(|written| form.end(bytes, at, written)));
+                .flat_map(|form| WAYS.map(|written| form.end(bytes, at, written)));
             match ends.flatten().max() {
                 Some(end) => {
                     out.push_str(&text[from..at]);
@@ -130,28 +138,18 @@ impl Form {
     }
 
     /// Where this ends in `text`, if it is there from `at` on, `written` so.
-    fn end(&self, text: &[u8], mut at: usize, written: Written) -> Option<usize> {
+    fn end(&self, text: &[u8], at: usize, written: Written) -> Option<usize> {
         let any = |byte: u8| byte.is_ascii_alphanumeric() || b"+/".contains(&byte);
-        let read = |at: usize, space: bool| {
-            let rest = text.get(at..)?;
-            let (byte, long) = match (written, rest) {
-                (Written::Percent, [b'%', high, low, ..]) => {
-                    let digit = |digit: u8| char::from(digit).to_digit(16);
-                    let byte = digit(*high)? * 16 + digit(*low)?;
-                    (u8::try_from(byte).ok()?, 3)
-                }
-                (Written::Percent, [b'+', ..]) if space => (b' ', 1),
-                (Written::Json, [b'\\', byte, ..]) => (*byte, 2),
-                (_, [byte, ..]) => (*byte, 1),
-                (_, []) => return None,
-            };
+        let read = |at, space| {
+            let (byte, next) = written.read(text, at, space)?;
             let byte = match byte {
                 b'-' if self.base64 => b'+',
                 b'_' if self.base64 => b'/',
                 byte => byte,
             };
-            Some((byte, at + long))
+            Some((byte, next))
         };
+        let mut at = (at, 0);
         for byte in &self.bytes {
             let (is, next) = read(at, *byte == Some(b' '))?;
             if !byte.map_or_else(|| any(is), |byte| byte == is) {
@@ -160,8 +158,75 @@ impl Form {
             at = next;
         }
         let more = read(at, false).filter(|(byte, _)| self.more && any(*byte));
-        Some(more.map_or(at, |(_, next)| next))
+        Some(more.map_or(at, |(_, next)| next).0)
     }
+}
+
+impl Written {
+    /// The byte of `text` at `at`, and where the next one is: each where in the text, and how many bytes of the character
+    /// escaped there come before. With `space`, a `+` may stand for one.
+    fn read(
+        self,
+        text: &[u8],
+        (at, before): (usize, usize),
+        space: bool,
+    ) -> Option<(u8, (usize, usize))> {
+        let rest = text.get(at..)?;
+        match self {
+            Written::Percent(times) => {
+                let (byte, next) = percent(text, at, times, space)?;
+                Some((byte, (next, 0)))
+            }
+            Written::Json => match (escaped(rest), rest) {
+                (Some((character, long)), _) => {
+                    let mut bytes = [0; 4];
+                    let bytes = character.encode_utf8(&mut bytes).as_bytes();
+                    let last = before + 1 == bytes.len();
+                    let next = if last {
+                        (at + long, 0)
+                    } else {
+                        (at, before + 1)
+                    };
+                    Some((*bytes.get(before)?, next))
+                }
+                (None, [b'\\', byte, ..]) => Some((*byte, (at + 2, 0))),
+                (None, _) => Some((*rest.first()?, (at + 1, 0))),
+            },
+        }
+    }
+}
+
+/// The byte of `text` at `at`, percent-encoded `times` times, and where the next one is. With `space`, a `+` stands for one.
+fn percent(text: &[u8], at: usize, times: u8, space: bool) -> Option<(u8, usize)> {
+    let Some(times) = times.checked_sub(1) else {
+        return Some((*text.get(at)?, at + 1));
+    };
+    let digit = |at| {
+        let (digit, next) = percent(text, at, times, false)?;
+        Some((char::from(digit).to_digit(16)?, next))
+    };
+    let encoded = |at| {
+        let (high, at) = digit(at)?;
+        let (low, at) = digit(at)?;
+        Some((u8::try_from(high * 16 + low).ok()?, at))
+    };
+    let (byte, next) = percent(text, at, times, space)?;
+    match byte {
+        b'%' => encoded(next).or(Some((byte, next))),
+        b'+' if space => Some((b' ', next)),
+        _ => Some((byte, next)),
+    }
+}
+
+/// The character JSON writes as `\u` and four digits where `text` begins, or as two of those, and how long that is.
+fn escaped(text: &[u8]) -> Option<(char, usize)> {
+    let unit = |at: usize| {
+        let digits = text.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let units = [unit(0)?].into_iter().chain(unit(6));
+    let character = char::decode_utf16(units).next()?.ok()?;
+    Some((character, character.len_utf16() * 6))
 }
 
 #[cfg(test)]
@@ -177,6 +242,10 @@ mod tests {
             r#"p\"a s?s>~"#,
             "p%22a%20s%3Fs%3E~",
             "p%22a+s%3Fs%3E%7E",
+            r"p\u0022a s?s\u003e~",
+            // As an address in another's query.
+            "p%2522a%2520s%253Fs%253E~",
+            "p%2522a%2Bs%253Fs%253E%257E",
             // In part, and in small letters.
             "p\"a%20s?s%3e~",
             "cCJhIHM/cz5+",
@@ -197,5 +266,15 @@ mod tests {
             assert_eq!(secrets.blank(written.to_owned()), blanked);
         }
         assert_eq!(secrets.blank("p\"a s?s>".to_owned()), "p\"a s?s>");
+
+        // Characters JSON writes as one escape, or as two, and a secret that looks encoded itself.
+        secrets.keep("clé🐎 50%25");
+        for written in [
+            r#""cl\u00e9\ud83d\uDC0E 50%25""#,
+            "\"clé🐎 50%25\"",
+            "\"cl%C3%A9%F0%9F%90%8E+50%2525\"",
+        ] {
+            assert_eq!(secrets.blank(written.to_owned()), "\"[secret]\"");
+        }
     }
 }

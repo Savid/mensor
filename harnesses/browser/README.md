@@ -146,8 +146,8 @@ A caller can log a mind in without the mind ever holding the password. This hold
    been used. A page seen to have gone elsewhere before Enter was sent is `changed`, as it may have sent it or not. One
    that went by itself in the instant before Enter reached it can, rarely, be `done`.
 
-From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, percent-encoded, or in
-base64 with whatever is beside it. A page that says it is not pictured: `screenshot` and `field` are refused.
+From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, percent-encoded once or
+twice, or in base64 with whatever is beside it. A page that says it is not pictured: `screenshot` and `field` are refused.
 
 What is not covered: a page is given the secret, so its scripts may send it anywhere, or show it in a way this does not
 know, such as backwards. And what is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a
