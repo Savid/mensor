@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -101,8 +102,9 @@ fn allow(service: &str) {
          VALUES ('kTCCService{service}', 'io.github.savid.desktop-harness', 0, 2, 4, 1)"
     );
     let settings = "/Library/Application Support/com.apple.TCC/TCC.db";
+    // macOS writes there too: its lock is waited for.
     let done = Command::new("sudo")
-        .args(["-n", "sqlite3", settings, &row])
+        .args(["-n", "sqlite3", "-cmd", ".timeout 30000", settings, &row])
         .status();
     assert!(done.unwrap().success());
 }
@@ -144,7 +146,7 @@ fn idle() -> [Duration; 2] {
 
 /// A window with a line of text: see `live.swift`.
 struct Line {
-    app: Child,
+    _app: Ending,
     said: PathBuf,
 }
 
@@ -158,7 +160,10 @@ impl Line {
             .status();
         assert!(built.unwrap().success());
         let app = Command::new(program).arg(&said).spawn().unwrap();
-        let line = Self { app, said };
+        let line = Self {
+            _app: Ending(app),
+            said,
+        };
         eventually(|| line.said.exists());
         line
     }
@@ -168,10 +173,13 @@ impl Line {
     }
 }
 
-impl Drop for Line {
+/// A program that ends with what holds it.
+struct Ending(Child);
+
+impl Drop for Ending {
     fn drop(&mut self) {
-        let _ = self.app.kill();
-        let _ = self.app.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -217,6 +225,38 @@ fn site() -> String {
 #[ignore = "takes the screen of a Mac that nobody uses, and sudo"]
 fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_its_caller() {
     let harness = Harness::new();
+    it_asks_for_access(&harness);
+    let line = Line::new(harness.0.path());
+    // One that fails does not hide what the next ones find.
+    let mut failed = Vec::new();
+    let mut step = |name: &'static str, run: &dyn Fn()| {
+        eprintln!("step: {name}");
+        if catch_unwind(AssertUnwindSafe(run)).is_err() {
+            failed.push(name);
+            dismiss();
+        }
+    };
+    step("its input arrives and passes for no person's", &|| {
+        its_input_arrives_and_passes_for_no_person_s(&harness, &line);
+    });
+    step("a line stops with its caller", &|| {
+        a_line_stops_with_its_caller(&harness, &line);
+    });
+    step("System Settings takes no input", &|| {
+        system_settings_takes_no_input(&harness);
+    });
+    step("a launch waits for the front or says who has it", &|| {
+        a_launch_waits_for_the_front_or_says_who_has_it(&harness);
+    });
+    drop(line);
+    step("a link in Safari works", &|| {
+        a_link_in_safari_works(&harness);
+    });
+    assert!(failed.is_empty(), "failed steps: {failed:?}");
+}
+
+/// What every step needs: both accesses, each asked for and then given.
+fn it_asks_for_access(harness: &Harness) {
     let asked = harness.run(&["state"]);
     assert_eq!(asked["stopped"]["reason"], "guard");
     let withheld = json!(["Accessibility", "Screen Recording"]);
@@ -246,7 +286,9 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
         dismiss();
         harness.run(&["state"])["stopped"]["reason"] == "done"
     });
-    let line = Line::new(harness.0.path());
+}
+
+fn its_input_arrives_and_passes_for_no_person_s(harness: &Harness, line: &Line) {
     let began = Instant::now();
     for command in [
         &["insert", "typed"][..],
@@ -266,30 +308,35 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
         );
     }
     eventually(|| line.text() == "typeda");
+}
 
-    // Its caller goes in the middle of a line.
+/// The caller goes in the middle of the line.
+fn a_line_stops_with_its_caller(harness: &Harness, line: &Line) {
+    let before = line.text();
     let shown = harness.run(&["screenshot"]);
     let frame = shown["facts"]["frame"].as_str().unwrap();
-    let mut caller = harness
+    let caller = harness
         .command(&["insert", "--submit", "--frame", frame, &"x".repeat(4000)])
         .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    eventually(|| line.text().len() > 50);
-    caller.kill().unwrap();
+        .spawn();
+    let mut caller = Ending(caller.unwrap());
+    eventually(|| line.text().len() > before.len() + 50);
+    caller.0.kill().unwrap();
     let seen = line.text().len();
-    caller.wait().unwrap();
+    caller.0.wait().unwrap();
     harness.act(&["insert", "--submit", "end"]);
     eventually(|| line.text().ends_with('\n'));
     let text = line.text();
-    let sent = text.strip_prefix("typeda").unwrap();
+    let sent = text.strip_prefix(&before).unwrap();
     let sent = sent.strip_suffix("end\n").unwrap();
     assert!(
         sent.len() < seen + 400 && sent.bytes().all(|c| c == b'x'),
         "{text}"
     );
+}
 
-    // Where access is given is for a person.
+/// Where access is given is for a person.
+fn system_settings_takes_no_input(harness: &Harness) {
     let settings = "com.apple.systempreferences";
     harness.run(&["launch", settings]);
     eventually(|| harness.run(&["state"])["facts"]["frontmost_app"] == settings);
@@ -310,9 +357,6 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     let refused = harness.run(&["click", "--frame", frame, "--x", "512", "--y", "400"]);
     let why = refused["stopped"]["detail"].as_str().unwrap();
     assert!(why.starts_with("System Settings"), "{why}");
-    a_launch_waits_for_the_front_or_says_who_has_it(&harness);
-    drop(line);
-    a_link_in_safari_works(&harness);
 }
 
 /// macOS leaves an application behind that someone typed elsewhere during the start of. Another cannot come to the front.
