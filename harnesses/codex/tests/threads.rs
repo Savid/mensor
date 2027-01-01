@@ -324,14 +324,14 @@ fn a_thread_settles_only_once_its_helpers_have() {
     assert_eq!(state(&done), "idle", "{done}");
     assert!(view(&done).ends_with("delegated"));
     let read = s.read();
-    let agent = &read["facts"]["agents"][0];
-    assert_eq!(agent["state"], "idle", "{read}");
-    assert_eq!(read["facts"]["steps"][0]["agent"], agent["agent"]);
+    let helper = &read["facts"]["helpers"][0];
+    assert_eq!(helper["state"], "idle", "{read}");
+    assert_eq!(read["facts"]["steps"][0]["helper"], helper["helper"]);
 }
 
-/// A report wakes the agent it is for, and no hook tells of that. The answer from before is not the last.
+/// A report wakes the helper it is for, and no hook tells of that. The answer from before is not the last.
 #[test]
-fn a_helper_s_report_that_wakes_its_agent_is_waited_for() {
+fn a_helper_s_report_that_wakes_its_helper_is_waited_for() {
     let s = Session::new();
     s.start("Wake");
     s.until_helpers_work();
@@ -353,69 +353,69 @@ fn a_helper_at_its_second_task_is_waited_for() {
 }
 
 impl Session {
-    /// The agents under the first thread.
-    fn agents(&self) -> Vec<Value> {
+    /// The helpers under the first thread.
+    fn helpers(&self) -> Vec<Value> {
         let read = self.read();
-        read["facts"]["agents"].as_array().unwrap().clone()
+        read["facts"]["helpers"].as_array().unwrap().clone()
     }
 }
 
 /// No hook tells of its end, but the one of the call that interrupts it does. One of its steps is told of after that.
 #[test]
-fn an_agent_that_another_interrupts_is_not_waited_for() {
+fn a_helper_that_another_interrupts_is_not_waited_for() {
     let s = Session::new();
     let thread = s.start("Family")["facts"]["thread"].clone();
     assert_eq!(state(&s.wait()), "idle");
-    let agents = s.agents();
-    assert_eq!(agents[0]["name"], "/root/one");
-    assert_eq!(agents[0]["under"], thread);
-    assert_eq!(agents[1]["name"], "/root/one/two");
-    assert_eq!(agents[1]["under"], agents[0]["agent"]);
-    assert_eq!(agents[1]["state"], "interrupted");
+    let helpers = s.helpers();
+    assert_eq!(helpers[0]["name"], "/root/one");
+    assert_eq!(helpers[0]["under"], thread);
+    assert_eq!(helpers[1]["name"], "/root/one/two");
+    assert_eq!(helpers[1]["under"], helpers[0]["helper"]);
+    assert_eq!(helpers[1]["state"], "interrupted");
     let told = those(
         &s.record(20_000),
-        &json!({"kind": "agent", "agent": agents[1]["agent"]}),
+        &json!({"kind": "helper", "helper": helpers[1]["helper"]}),
     )
     .len();
     assert_eq!(told, 1);
 }
 
-/// Agents asked for at once can not be told apart, and a call that failed is none's.
+/// Helpers asked for at once can not be told apart, and a call that failed is none's.
 #[test]
-fn who_started_an_agent_is_said_only_if_it_is_sure() {
+fn who_started_a_helper_is_said_only_if_it_is_sure() {
     let s = Session::new();
     let thread = s.start("Pair")["facts"]["thread"].clone();
     assert_eq!(state(&s.wait()), "idle");
     s.send("Delegate");
     s.wait();
-    let agents = s.agents();
-    let named: Vec<_> = agents.iter().map(|a| a["name"].as_str()).collect();
+    let helpers = s.helpers();
+    let named: Vec<_> = helpers.iter().map(|a| a["name"].as_str()).collect();
     let [asks, inner, next, one] =
         ["/root/asks", "/root/asks/in", "/root/next", "/root/one"].map(Some);
     assert_eq!(
         named,
         [asks, None, None, None, None, inner, next, one],
-        "{agents:#?}"
+        "{helpers:#?}"
     );
-    let under: Vec<_> = agents.iter().map(|a| &a["under"]).collect();
-    let (null, asks) = (&Value::Null, &agents[0]["agent"]);
+    let under: Vec<_> = helpers.iter().map(|a| &a["under"]).collect();
+    let (null, asks) = (&Value::Null, &helpers[0]["helper"]);
     let by = &thread;
     assert_eq!(under, [by, by, by, null, null, asks, by, by]);
 }
 
 #[test]
-fn a_thread_that_codex_s_window_starts_is_an_agent_under_its_own() {
+fn a_thread_that_codex_s_window_starts_is_a_helper_under_its_own() {
     let s = Session::new();
     let thread = s.start("Beside")["facts"]["thread"].clone();
     s.until_helpers_work();
     let done = s.wait();
     assert_eq!(state(&done), "idle", "{done}");
     assert!(view(&done).ends_with("started it"));
-    assert_eq!(s.agents()[0]["name"], "side");
+    assert_eq!(s.helpers()[0]["name"], "side");
     let entries = s.record(1000);
     let replies = those(&entries, &json!({"reply": "SIDE"}));
     assert_eq!(replies.len(), 1);
-    let whose = json!({"agent": replies[0]["agent"], "under": thread, "task": "the task"});
+    let whose = json!({"helper": replies[0]["helper"], "under": thread, "task": "the task"});
     assert_eq!(those(&entries, &whose).len(), 1);
 }
 
@@ -466,9 +466,9 @@ fn the_record_holds_every_step_whole_and_in_order() {
     assert_eq!(s.record(1), entries);
 }
 
-/// The ends of the turns of `agent`, or of the thread.
-fn ends(entries: &[Value], agent: &Value) -> Vec<String> {
-    let turns = those(entries, &json!({"kind": "turn", "agent": agent}));
+/// The ends of the turns of `helper`, or of the thread.
+fn ends(entries: &[Value], helper: &Value) -> Vec<String> {
+    let turns = those(entries, &json!({"kind": "turn", "helper": helper}));
     let states = turns.iter().map(|e| e["state"].as_str().unwrap());
     states
         .filter(|s| *s != "working")
@@ -485,7 +485,7 @@ fn a_turn_is_recorded_to_end_once() {
     kill(&s.pid("codex --dangerously"));
     assert_eq!(state(&s.wait()), "error");
     assert_eq!(ends(&s.record(20_000), &Value::Null), ["error"]);
-    // Here only an agent under it is cut short.
+    // Here only a helper under it is cut short.
     s.send("Delegate");
     s.until_helpers_work();
     kill(&s.pid("codex --dangerously"));
@@ -493,7 +493,7 @@ fn a_turn_is_recorded_to_end_once() {
     assert_eq!(state(&failed), "error", "{failed}");
     let entries = s.record(20_000);
     assert_eq!(ends(&entries, &Value::Null), ["error", "idle"]);
-    assert_eq!(ends(&entries, &s.agents()[0]["agent"]), ["interrupted"]);
+    assert_eq!(ends(&entries, &s.helpers()[0]["helper"]), ["interrupted"]);
 }
 
 /// A hook's reader takes only so much.
@@ -561,7 +561,7 @@ fn a_halt_ends_helpers() {
     s.halt();
     let read = s.read();
     assert_eq!(read["facts"]["state"], "interrupted", "{read}");
-    assert_eq!(read["facts"]["helpers"], Value::Null);
+    assert_eq!(read["facts"]["helpers"][0]["state"], "interrupted");
 }
 
 #[test]

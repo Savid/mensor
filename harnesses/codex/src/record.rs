@@ -1,4 +1,4 @@
-//! What a thread and the agents under it did, whole and in order: numbered entries, to be read page by page.
+//! What a thread and the helpers under it did, whole and in order: numbered entries, to be read page by page.
 
 use std::fs::File;
 use std::io;

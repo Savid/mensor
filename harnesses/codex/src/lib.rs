@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-mod agents;
+mod helpers;
 pub mod hooks;
 mod record;
 mod terminal;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use serde_json::{Value, json};
 
-use agents::Agent;
+use helpers::Helper;
 use hooks::Desk;
 use record::{Log, Record};
 use terminal::Terminal;
@@ -37,7 +37,7 @@ const WAIT_MS: u64 = 120_000;
 /// How much of an answer a reply holds unless told, and the most.
 const REPLY_CHARS: u64 = 4000;
 const REPLY_MAX: u64 = 100_000;
-/// Of how many threads, or agents of one, a reply tells besides those at work, and the most whose answers it gives.
+/// Of how many threads, or helpers of one, a reply tells besides those at work, and the most whose answers it gives.
 const LISTED: usize = 100;
 const ANSWERS: usize = 10;
 /// How many bytes of a record a reply holds unless told, and the most.
@@ -96,7 +96,7 @@ with all it knew. Then `thread_wait` for its answer.",
             .operand("text"),
             Spec::new(
                 "thread_wait",
-                "Wait until one of the threads settles (its turn is over, and that of every agent it started, whose report no \
+                "Wait until one of the threads settles (its turn is over, and that of every helper it started, whose report no \
 longer may wake it) or asks its user something, and give its answer; or until `timeout_ms`. Without `threads`, every thread \
 not yet settled, or whose answer was not given yet.",
             )
@@ -110,8 +110,8 @@ not yet settled, or whose answer was not given yet.",
                 .operand("thread"),
             Spec::new(
                 "thread_record",
-                "Read all that a thread and the agents under it did, page by page, as numbered entries: each turn with its \
-prompt and its answer, each tool call as it begins and as it ends, each agent. `next` is the `after` of the next page.",
+                "Read all that a thread and the helpers under it did, page by page, as numbered entries: each turn with its \
+prompt and its answer, each tool call as it begins and as it ends, each helper. `next` is the `after` of the next page.",
             )
             .field(thread().required())
             .field(Field::int("after", "The number of the last entry already read; from the first if not given.", 0, 1 << 53))
@@ -119,7 +119,7 @@ prompt and its answer, each tool call as it begins and as it ends, each agent. `
             .operand("thread"),
             Spec::new(
                 "thread_halt",
-                "Stop a thread: end its Codex and all that it or its agents started, servers it left running too. Without \
+                "Stop a thread: end its Codex and all that it or its helpers started, servers it left running too. Without \
 `thread`, all of this session's. `done` means that all of that has ended; work \
 handed to a service that already ran (tmux, systemd, docker) may go on. `thread_send` has a thread go on.",
             )
@@ -602,9 +602,9 @@ fn changed(thread: &Thread, asks: bool) -> Option<&'static str> {
     }
 }
 
-/// All there is to tell of `thread`, with what its window shows if it `asked` something there, and the `agents` under it if
+/// All there is to tell of `thread`, with what its window shows if it `asked` something there, and the `helpers` under it if
 /// they are wanted; and its facts.
-fn tell(thread: &mut Thread, asked: Option<&str>, args: &Args, agents: bool) -> (String, Value) {
+fn tell(thread: &mut Thread, asked: Option<&str>, args: &Args, helpers: bool) -> (String, Value) {
     thread.told |= thread.settled();
     let most = usize::try_from(args.int("chars").unwrap_or(REPLY_CHARS)).unwrap_or(usize::MAX);
     let steps = usize::try_from(args.int("steps").unwrap_or(0)).unwrap_or(STEPS);
@@ -613,13 +613,13 @@ fn tell(thread: &mut Thread, asked: Option<&str>, args: &Args, agents: bool) -> 
         .collect();
     let mut facts = facts(thread);
     let mut data = String::new();
-    if agents && !thread.agents.list.is_empty() {
-        let agents: Vec<_> =
-            (latest(&thread.agents.list, Agent::works).map(Agent::facts)).collect();
-        for agent in &agents {
-            let _ = writeln!(data, "agent: {agent}");
+    if helpers && !thread.helpers.list.is_empty() {
+        let helpers: Vec<_> =
+            (latest(&thread.helpers.list, Helper::works).map(Helper::facts)).collect();
+        for helper in &helpers {
+            let _ = writeln!(data, "helper: {helper}");
         }
-        facts["agents"] = json!(agents);
+        facts["helpers"] = json!(helpers);
     }
     if !steps.is_empty() {
         facts["steps"] = json!(steps);
@@ -706,7 +706,7 @@ fn line(thread: &Thread, how: &str) -> String {
     if let Some(why) = &thread.unseen {
         let _ = write!(line, "\nit could not be looked at just now: {why}");
     }
-    for helper in thread.helpers() {
+    for helper in thread.working() {
         let _ = write!(line, "\n{} under it is working", helper.id);
     }
     if let Some((helper, _)) = &thread.reports {
@@ -734,7 +734,7 @@ fn facts(thread: &Thread) -> Value {
     if let Some(why) = &thread.unseen {
         facts["unseen"] = json!(why);
     }
-    let helpers: Vec<_> = thread.helpers().map(|agent| &agent.id).collect();
+    let helpers: Vec<_> = thread.working().map(Helper::facts).collect();
     if !helpers.is_empty() {
         facts["helpers"] = json!(helpers);
     }
