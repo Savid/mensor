@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use coalition::{END, Job, clear, clear_job, processes};
+use coalition::{END, Job, boot, clear, clear_job, processes};
 
 const PREFIX: &str = "coalition-test";
 
@@ -437,63 +437,34 @@ fn an_end_reaches_its_own_when_it_cannot_look_for_others() {
 }
 
 #[test]
-fn a_planted_record_ends_nothing_that_is_not_the_jobs() {
+fn a_record_of_another_boot_ends_nothing_and_goes() {
     let (jobs, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mark = mark(12);
-    // Of a coalition that is neither this process's nor of a job here.
-    let other = job(others.path(), &format!("sleep {mark} & echo up > up; wait")).unwrap();
-    said(other.folder(), "up");
+    let live = job(others.path(), &format!("sleep {mark} & echo up > up; wait")).unwrap();
+    said(live.folder(), "up");
     let outer = job(jobs.path(), "echo up > up; sleep 20").unwrap();
     said(outer.folder(), "up");
-    let boot = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "kern.bootsessionuuid"])
-        .output()
-        .unwrap();
-    let boot = String::from_utf8(boot.stdout).unwrap();
-    let inside = outer.coalition();
-    let owner = processes(Some(inside)).unwrap()[0];
-    for (name, victim) in [
-        (format!("{PREFIX}.{}", "a".repeat(32)), other.coalition()),
-        ("com.example.agent".to_owned(), other.coalition()),
-    ] {
-        let folder = jobs.path().join(name);
+    let before = "00000000-0000-0000-0000-000000000000";
+    let (now, named, inside) = (boot().unwrap(), live.coalition(), outer.coalition());
+    let plant = |name: &str, record: String| {
+        let folder = jobs.path().join(format!("{PREFIX}.{}", name.repeat(32)));
         fs::create_dir(&folder).unwrap();
-        let record = format!(
-            "{} {victim} {} {} {inside}\n",
-            boot.trim(),
-            owner.pid(),
-            owner.version()
-        );
         fs::write(folder.join("record"), record).unwrap();
-    }
-    let told = outer.end();
-    assert!(running(&mark) >= 1, "the end of a job reached another");
-    assert!(told.is_err(), "it said nothing of what it left");
-    let told = clear(jobs.path(), PREFIX);
-    assert!(running(&mark) >= 1, "a clear ended what is no job here");
-    assert!(told.is_err(), "it said nothing of what it left");
-}
-
-#[test]
-fn a_changed_record_ends_nothing_that_is_not_the_jobs() {
-    let (jobs, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (left, mark) = (mark(13), mark(14));
-    let other = job(others.path(), &format!("sleep {mark} & echo up > up; wait")).unwrap();
-    said(other.folder(), "up");
-    leave_one(jobs.path(), &left);
-    let mut folders = fs::read_dir(jobs.path()).unwrap().flatten();
-    let record = folders.find_map(|entry| Some(entry.path()).filter(|path| path.is_dir()));
-    let record = record.unwrap().join("record");
-    let real = fs::read_to_string(&record).unwrap();
-    let mut words: Vec<_> = real.split_whitespace().map(str::to_owned).collect();
-    words[1] = other.coalition().to_string();
-    fs::write(&record, words.join(" ")).unwrap();
-    let told = clear(jobs.path(), PREFIX);
-    assert!(running(&mark) >= 1, "it ended another job");
-    assert!(told.is_err(), "it said nothing of what it left");
-    fs::write(&record, real).unwrap();
-    assert_eq!(clear(jobs.path(), PREFIX).unwrap(), 1);
-    assert_eq!(running(&left), 0);
+        folder
+    };
+    plant("a", format!("{before} {named} 1 1 {inside}\n"));
+    // As the first version wrote them: no reason to complain for ever.
+    plant("b", format!("{before} {named}\n"));
+    let odd = plant("c", format!("{now} {named}\n"));
+    outer.end().unwrap();
+    drop(outer);
+    assert!(clear(jobs.path(), PREFIX).is_err(), "it hid the odd one");
+    assert!(running(&mark) >= 1, "it ended what the record named");
+    let folders = fs::read_dir(jobs.path()).unwrap().flatten();
+    let kept: Vec<_> = (folders.map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(kept, [odd]);
 }
 
 #[test]
