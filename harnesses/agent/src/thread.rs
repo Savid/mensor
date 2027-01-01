@@ -299,7 +299,8 @@ impl Thread {
                 for one in &mut questions {
                     one.text = whole(&one.text);
                     for choice in &mut one.choices {
-                        choice.label = whole(&choice.label);
+                        // On one line, as an answer has to be.
+                        choice.label = whole(&choice.label.replace(char::is_control, " "));
                         choice.about = whole(&choice.about);
                     }
                 }

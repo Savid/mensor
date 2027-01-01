@@ -471,14 +471,13 @@ fn a_question_too_long_to_keep_whole_is_cut() {
 #[test]
 fn a_question_is_one_whichever_tool_asks_it() {
     let mut t = Told::new();
-    let asks =
-        json!({"questions": [{"title": "Which?", "options": ["red", "blue"]}, {"title": "Why?"}]});
+    let asks = json!({"questions": [{"title": "Which?", "options": ["red", "light\nblue"]}, {"title": "Why?"}]});
     t.begin("request_user_input_async", &asks, &json!({}));
     let asked = t.thread.questions.open[0].facts();
     assert_eq!(
         asked["asks"],
         json!([
-            {"kind": "choice", "text": "Which?", "choices": [{"label": "red"}, {"label": "blue"}]},
+            {"kind": "choice", "text": "Which?", "choices": [{"label": "red"}, {"label": "light blue"}]},
             {"kind": "text", "text": "Why?"},
         ])
     );
