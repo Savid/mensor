@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
-use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::fs::inotify;
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
@@ -545,6 +545,30 @@ fn serves_to(stream: &UnixStream, owner: Uid) -> bool {
         .local_addr()
         .is_ok_and(|address| address.as_pathname().is_some());
     has_file || is(stream, owner)
+}
+
+/// Waits for `most` at most until `stream` can be read, which is so too once its other end has gone. It gives false if
+/// before that nobody has this process's standard output open to read any more: one that only reads late has.
+pub(crate) fn answered(stream: &UnixStream, most: Duration) -> io::Result<bool> {
+    let until = Instant::now() + most;
+    let output = io::stdout();
+    loop {
+        // Asked nothing of a descriptor, the kernel still tells that its other end has gone.
+        let mut fds = [
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(&output, PollFlags::empty()),
+        ];
+        let left = until.saturating_duration_since(Instant::now());
+        match poll(
+            &mut fds,
+            Some(&Timespec::try_from(left).unwrap_or_default()),
+        ) {
+            Ok(0) => return Err(ErrorKind::TimedOut.into()),
+            Ok(_) => return Ok(!fds[0].revents().is_empty()),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Connects to the daemon's socket.

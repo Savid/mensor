@@ -197,7 +197,9 @@ serves on. The client starts it detached, in its own session and process group (
 A caller has gone once it has closed its connection; one that only writes no more has not. A request whose caller has
 gone before its turn, or that a `stop` overtakes, is not begun. One under way is not stopped: only the harness knows
 what may be cut short. `caller::wait` sleeps until its caller has gone or a `stop` waits, and `caller::fd` is a
-descriptor to poll beside others for the same.
+descriptor to poll beside others for the same. A client goes too, and exits 6, once nobody can read its standard output
+any more: one whose own caller was killed does not keep the session waiting. One that is only read late stays, and so
+does a `stop`.
 
 - An action that only waits ends then. One that changes something ends where it leaves no half of it.
 - A reply nobody takes is lost, as the kit keeps none. So an action that hands something out once, such as an answer
@@ -239,6 +241,8 @@ KiB.
 | `refused` | 64 | Nothing was done: the request was malformed or out of bounds, or the command cannot run now. |
 
 The client exits 6 when it cannot print a reply, and 1 when it cannot reach a daemon. The code is always the reason's.
+An exit of 6 does not say that the action was done: a client that nobody reads any more does not wait for its reply, and
+the action may then not have begun, as in `say hello | :`. Standard error says which it was.
 
 - A caller may pass on only the `detail` of an `error` or a `refused`, so it says all there is to say.
 - `trace` holds at most 200 events of at most 400 bytes of text each. Past them the oldest go, and a first `dropped`

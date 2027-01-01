@@ -409,6 +409,42 @@ fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
 }
 
 #[test]
+fn a_client_goes_with_whoever_reads_it_but_not_for_a_late_one() {
+    let dir = session_dir();
+    let run = |script: &str| {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).arg(echo()).arg(dir.path());
+        command.stdout(Stdio::piped()).spawn().unwrap()
+    };
+    assert!(
+        run("\"$0\" --dir \"$1\" say hello")
+            .wait()
+            .unwrap()
+            .success()
+    );
+    let began = std::time::Instant::now();
+    let mut left = run("exec \"$0\" --dir \"$1\" wait --ms 60000");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(left.stdout.take());
+    assert_eq!(left.wait().unwrap().code(), Some(6));
+    // Its reader takes nothing until long after the reply, and its pipe is full.
+    let late = run("dd if=/dev/zero bs=65536 count=1 2> /dev/null
+        exec \"$0\" --dir \"$1\" wait --ms 100");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let late = late.wait_with_output().unwrap();
+    assert_eq!(
+        (late.status.code(), late.stdout.len()),
+        (Some(0), 65536 + 6)
+    );
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    // A `stop` ends the session though nobody hears of it.
+    let mut stop = run("sleep 0.3; exec \"$0\" --dir \"$1\" stop");
+    drop(stop.stdout.take());
+    stop.wait().unwrap();
+    assert!(!dir.path().join("daemon.json").exists());
+}
+
+#[test]
 fn a_session_inside_another_ends_with_it_and_cleans_up() {
     let (outer, inner) = (session_dir(), session_dir());
     let at = inner.path();

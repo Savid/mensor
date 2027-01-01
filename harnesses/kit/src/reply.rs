@@ -64,7 +64,7 @@ impl Reason {
     }
 }
 
-/// The exit status of a client that could not print its reply.
+/// The exit status of a client that could not print its reply, or did not wait for it as nobody would read it.
 pub const UNPRINTED: i32 = 6;
 /// The exit status of a client that could not reach a daemon, which `Reason::Error` shares.
 pub const UNREACHED: i32 = 1;
