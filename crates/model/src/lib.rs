@@ -206,6 +206,9 @@ pub struct Config {
 }
 
 impl Config {
+    /// The [`silence_timeout`](Self::silence_timeout) unless a host says.
+    pub const SILENCE_TIMEOUT: Duration = Duration::from_mins(10);
+
     /// The defaults for `model` behind the Messages API.
     pub fn messages(credential: Credential, model: impl Into<String>) -> Self {
         Self {
@@ -218,7 +221,7 @@ impl Config {
             fallbacks: true,
             max_retries: 4,
             connect_timeout: Duration::from_secs(10),
-            silence_timeout: Duration::from_mins(10),
+            silence_timeout: Self::SILENCE_TIMEOUT,
             stall_timeout: Duration::from_mins(10),
             tool_images: Api::Messages.tool_images(),
             all_thinking: false,

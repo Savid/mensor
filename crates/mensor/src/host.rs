@@ -85,7 +85,11 @@ pub struct Hosting {
     /// sign of life meanwhile, such as every 30 seconds, less finds out
     /// sooner that it has frozen. One that sends only those, and none of the
     /// answer, is given up after 600 seconds, or after this if it is more.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(
+        long,
+        default_value_t = mensor_model::Config::SILENCE_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     silence_timeout: u64,
     /// How hard `--model`, and the models behind its API, work unless a
     /// mind says, in that API's words: for Claude low, medium, high, xhigh
@@ -487,7 +491,6 @@ mod tests {
         assert!(forks("lots").is_err());
         assert!(parsed(&["--max-tokens", "16"]).is_ok());
         assert!(parsed(&["--max-tokens", "15"]).is_err());
-        assert_eq!(parsed(&[]).unwrap().silence_timeout, 600);
         assert!(parsed(&["--silence-timeout", "0"]).is_err());
         let offered = parsed(&["--models", "claude-haiku-5-5, claude-sonnet-5-5"]).unwrap();
         assert_eq!(offered.models, ["claude-haiku-5-5", "claude-sonnet-5-5"]);
