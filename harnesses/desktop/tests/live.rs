@@ -416,6 +416,8 @@ fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
     assert_eq!(behind["stopped"]["reason"], "bound");
     let why = behind["stopped"]["detail"].as_str().unwrap();
     assert!(why.contains("org.example.slow is still in front"), "{why}");
+    // That one can be in front for a moment as it starts, and then it is never activated.
+    assert!(why.contains("(activate "), "{why}");
     assert!(why.contains("use focus"), "{why}");
 
     // Nothing is brought forward while macOS asks something.
