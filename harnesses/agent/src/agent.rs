@@ -44,6 +44,11 @@ pub(crate) trait Agent: Debug + Sync {
     /// What its window shows. Once a message is `typed` and not entered, that stands there too, whatever it looks like.
     fn screen(&self, screen: &Screen, typed: bool) -> Shown;
 
+    /// What its window asks before it works, if that can be answered by choosing.
+    fn first(&self, _screen: &Screen) -> Option<First> {
+        None
+    }
+
     /// What to paste so that Enter sends `text` as a message, or why it cannot be sent.
     fn entry(&self, text: &str) -> Result<String, String>;
 
@@ -175,6 +180,15 @@ impl Shown {
     pub(crate) fn asks(&self) -> bool {
         matches!(self, Shown::Asks | Shown::Unknown | Shown::Skips(_))
     }
+}
+
+/// What an agent asks once before it works, in its own words.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct First {
+    /// As the window has it, whatever is hidden in it. Its choices stand below each other as they do here.
+    pub(crate) asks: Question,
+    /// The one of them that its mark stands at, which Enter would take.
+    pub(crate) at: usize,
 }
 
 /// How an agent goes on without an answer, with nothing saved.

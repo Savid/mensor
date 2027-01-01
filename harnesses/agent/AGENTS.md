@@ -9,7 +9,8 @@ nothing that no agent uses yet. The commands, their descriptions and facts name 
 An agent is told by keys and read by its hooks. Its own files are not read: Codex says that their form may change. The
 screen is read only for what no hook tells: that the agent is ready, that a turn ended without an answer, that a helper's
 report started none, that it asks its user something, whether the row for messages is empty, and the effort it runs
-with. Never read an answer off the screen, and never give one there that the agent would save among the user's settings.
+with. Never read an answer off the screen, and never give one there that the agent would save among the user's settings, but
+for a choice that a person made, by `agent_setup_answer`.
 
 Who started a helper, and its name, are said only where the hooks leave no other possibility. Never guess them, by time or
 order either.
@@ -18,8 +19,9 @@ The hooks only tell. They print nothing, succeed always, and are the only ones w
 something is held, and prints the answer. Whatever goes wrong with it, it prints that there is none: never approve, and
 never leave a question to a window where nobody is.
 
-What an agent asks before it works is about its user's account, folders and rights. Never answer it
-here, and never add a setting or a flag that would skip it.
+What an agent asks before it works is about its user's account, folders and rights. It is answered only by
+`agent_setup_answer`, in a session that is for that alone, with the choice that it is given. Never add a default, a
+timer that answers, a setting or a flag that would skip it.
 
 What a thread does follows from its hooks and from looks at its window, at the time of each: that is decided in
 `src/thread.rs`, and tested there without a terminal. `tests/threads.rs` is for what only the built programs show.
@@ -31,6 +33,7 @@ What a thread does follows from its hooks and from looks at its window, at the t
 | `src/check.rs` | Whether an agent's program is there, new enough and logged in |
 | `src/codex.rs` | Codex: its command line, settings and trust, its hooks, its window, its tools for helpers |
 | `src/claude.rs` | Claude Code: the same |
+| `src/setup.rs` | What an agent asks a person once, before it works |
 | `src/hooks.rs` | The program an agent runs at each hook, and the daemon's side that hears it |
 | `src/thread.rs` | One thread, as its hooks tell of it |
 | `src/questions.rs` | What is asked, and the hooks that wait for an answer |

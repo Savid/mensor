@@ -10,7 +10,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::agent::{
-    About, Agent, Call, Did, Does, Done, Event, Heard, Left, Model, Setting, Shown, Start, visible,
+    About, Agent, Call, Did, Does, Done, Event, First, Heard, Left, Model, Setting, Shown, Start,
+    visible,
 };
 use crate::questions::{self, Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
@@ -63,6 +64,8 @@ const RULE: &str = "────";
 /// What stands below the choices of a dialog, and what does between them and the row for messages.
 const HINTS: [&str; 2] = ["to cancel", "to confirm"];
 const ABOVE: &str = "clear your message to answer";
+/// The questions before all else that are known, each by words of its own: whether it may work in a folder, and with all rights.
+const FIRST: [&str; 2] = ["Trust this ", "Bypass Permissions mode"];
 /// In how many rows from the end of a dialog those are looked for.
 const HINT_ROWS: usize = 4;
 
@@ -154,6 +157,36 @@ impl Agent for Claude {
         } else {
             Shown::Busy
         }
+    }
+
+    fn first(&self, screen: &Screen) -> Option<First> {
+        let rows: Vec<_> = screen.text.lines().map(str::trim).collect();
+        let marked = rows.iter().rposition(|row| row.starts_with(MARK))?;
+        let end = marked + rows[marked..].iter().position(|row| hint(row))?;
+        // The choices stand together, each on a row, and the first says no.
+        let top = rows[..=marked]
+            .iter()
+            .rposition(|row| row.contains("No, exit"))?;
+        let choices = rows[top..end].iter().map(|row| Choice {
+            label: row.trim_start_matches(MARK).trim_start().to_owned(),
+            about: String::new(),
+        });
+        // One line across the window begins it. Without that, its top may have gone out of the window, and nobody would know.
+        // Nor with two: the lower one may be of its text.
+        let mut lines = (0..top).filter(|&at| across(rows[at]));
+        let line = lines.next().filter(|_| lines.next().is_none())?;
+        let text = rows[line + 1..top].join("\n");
+        let known = FIRST.iter().any(|known| text.contains(known));
+        known.then(|| First {
+            asks: Question {
+                kind: Kind::Choice,
+                text,
+                choices: choices.collect(),
+                many: false,
+                cut: false,
+            },
+            at: marked - top,
+        })
     }
 
     fn entry(&self, text: &str) -> Result<String, String> {
@@ -364,6 +397,11 @@ fn write(file: &Path, settings: &Value) -> std::io::Result<()> {
         .mode(0o600)
         .open(file)?;
     file.write_all(settings.to_string().as_bytes())
+}
+
+/// Whether `row` is a line across the window, and no part of a file's name, which has 255 bytes at most.
+fn across(row: &str) -> bool {
+    row.len() > 255 && row.chars().all(|c| RULE.starts_with(c))
 }
 
 /// Whether `row` says how to answer a dialog.
@@ -637,6 +675,72 @@ mod tests {
         for other in ["one", &marked("one", "0"), &typed, &two] {
             assert_eq!(as_sent(other), other);
         }
+    }
+
+    /// As tty-harness gave it of the real one, without the empty rows.
+    #[test]
+    fn the_question_of_trust_is_known_and_where_its_mark_stands() {
+        let line = "─".repeat(160);
+        let rows = [
+            &line,
+            " Trust this folder?",
+            " /w/made-up-repository",
+            " Files here can run code without asking. Learn more",
+            " ❯ No, exit",
+            "   Yes, I trust this folder",
+            " enter to confirm · esc to cancel",
+        ];
+        let first = Claude.first(&screen(&rows, 1)).unwrap();
+        assert_eq!(first.at, 0);
+        let asks = json!({"kind": "choice",
+            "text": "Trust this folder?\n/w/made-up-repository\nFiles here can run code without asking. Learn more",
+            "choices": [{"label": "No, exit"}, {"label": "Yes, I trust this folder"}]});
+        assert_eq!(json!(first.asks), asks);
+    }
+
+    /// As it was seen, without the empty rows.
+    #[test]
+    fn the_warning_of_its_mode_is_given_whole_with_its_choices() {
+        let text = [
+            "WARNING: Claude Code running in Bypass Permissions mode",
+            "In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.",
+            "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged.",
+            "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.",
+            "https://code.claude.com/docs/en/security",
+        ];
+        let end = "  enter to confirm · esc to cancel";
+        let line = &*"─".repeat(160);
+        for (at, no, yes) in [
+            (0, "❯ No, exit", "  Yes, I accept"),
+            (1, "  No, exit", "❯ Yes, I accept"),
+        ] {
+            let rows = [&["something before", line][..], &text, &[no, yes, end]].concat();
+            let shown = screen(&rows, 1);
+            // Once its top is out of the window, it is not known, nor by a line that its text holds.
+            assert_eq!(Claude.first(&screen(&rows[2..], 1)), None);
+            let holds = [&[LINE][..], &rows[2..]].concat();
+            assert_eq!(Claude.first(&screen(&holds, 1)), None);
+            let two = [&[line, "Something new"][..], &rows[1..]].concat();
+            assert_eq!(Claude.first(&screen(&two, 1)), None);
+            assert!(Claude.screen(&shown, false).asks());
+            let first = Claude.first(&shown).unwrap();
+            assert_eq!(first.at, at);
+            let asks = json!({"kind": "choice", "text": text.join("\n"),
+                "choices": [{"label": "No, exit"}, {"label": "Yes, I accept"}]});
+            assert_eq!(json!(first.asks), asks);
+        }
+        let other = [text[0], line, "Something new", "❯ No, exit", "  Yes", end];
+        assert_eq!(Claude.first(&screen(&other, 1)), None);
+        let after = [
+            "  ~/ai/trial",
+            LINE,
+            "❯ Try \"fix typecheck errors\"",
+            LINE,
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents",
+        ];
+        let after = screen(&after, START);
+        assert!(matches!(Claude.screen(&after, false), Shown::Ready));
+        assert_eq!(Claude.first(&after), None);
     }
 
     #[test]

@@ -33,6 +33,8 @@ agent-harness stop                                                # the same for
 |---|---|---|
 | `agents` | | done: the agents there are, as `agents` in `facts`: each `agent`'s name, what it `needs`, its `options`, its [`models`](#model-and-effort), and the kinds of [question](#questions) it `asks` |
 | `agent_check` | `agent` (operand) | done: its program is here and new enough, with its `version` in `facts`, and whether it is `logged_in`, with its own words as `login` if not: a model of another provider may need none; changed: it is not, and why. Only a thread shows that a model works: if it does not, `error` has the reason |
+| `agent_setup` | `agent` (operand), `folder` | for a person alone, if the [policy](#policy) has `setup`. done: the agent asks nothing before it works there (`works`: true); changed: it asks this, as `question` (an id) and `asks`, in the form of a thread's [questions](#questions); error |
+| `agent_setup_answer` | `question` (operand), `answer` (the `label` of a choice, as it is written) | as `agent_setup`, for what it asks next, with what was `chosen`; done with `works`: false: the agent ended after that choice, as it does after a no, and asks again the next time; refused (no such question, or no such choice: the question stays); error (the question is gone; it says whether anything was chosen, or that this is not known) |
 | `thread_start` | `agent`, `prompt` (operand), `folder`, `options` (each NAME=VALUE) | done: the thread, at work; refused (no such folder, no such option, or a message that cannot be typed, as one with control characters); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
 | `thread_send` | `thread`, `text` (operand), `options`, one of these at least | done: it has the message, whose entry in the [record](#the-record) is number `entry`, which is missing if it is not sure to be this message's, or [other options](#model-and-effort) from its next turn on; changed (typed, and not taken yet); refused (as while it asks something, or a message that cannot be typed); error |
 | `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000, at most 20000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks something); bound; refused (none is left to wait for) |
@@ -97,6 +99,7 @@ Whoever starts the session gives it once, as `--policy` JSON:
 | Value | |
 |---|---|
 | `agents` | The agents that threads may be of. Without it, all that there are. |
+| `setup` | The session has no threads, but `agent_setup`, by which a person answers what an agent asks once before it works. `schema` lists that only with this, without the commands of threads, and marks it `"offered": false`: it is not for a model. That is no barrier to an agent with a shell, which can run this program by itself. |
 | `answer_s` | How long a question waits for its answer, in seconds, a day at most. Without it, an hour. |
 
 ## Questions
@@ -226,8 +229,13 @@ after a halt or for other options.
   the row for messages, no agents that go on without it, and no going on by itself once a usage limit is over.
 - **What it asks before all else.** Claude Code asks its user once whether they accept that mode, and for each
   repository they do not trust yet whether it may work there (a folder above covers plain folders, but no repository in
-  it). The harness never answers that by itself, and sets nothing aside that would ask: a start fails with the question,
-  and the user answers it by running `claude` there. Logging in is for `claude auth login`.
+  it). The harness never answers that by itself, and sets nothing aside that would ask: a start fails with the question.
+  The user answers it by running `claude` there, or in a session of its own whose policy has `setup`: `agent_setup`
+  gives the question in Claude Code's words, and `agent_setup_answer` takes one of its choices, which Claude Code then
+  keeps among the user's settings. Enter is pressed only on the choice seen marked in the question seen; between that
+  look and the key a gap stays, in which the window may change. A question whose top is not in the window is not known,
+  and nothing is pressed. A question that nobody answers keeps its Claude Code until the next `agent_setup` or `stop`.
+  Logging in is for `claude auth login`.
 - **Models.** From what its own picker is made of, asked for as an SDK does, with no prompt sent. The short names are
   the latest of a kind, and its hooks tell a thread's model by the whole one. Only they tell the effort, with a turn's
   first step or its end. One that the model does not have is taken as another without a word: then the thread says so.
@@ -269,5 +277,7 @@ The tests drive the built harness against stand-ins for both (`tests/fake`, Pyth
 against the real Codex 0.180.0 and the real Claude Code 2.1.358, each on Linux with all rights. Claude Code ran a
 command, asked a question, had a helper's report, fetched a page, followed a long message, was woken by a background
 command, and went on after a halt with another effort. Of its own, a `permission` was seen only without
-`--dangerously-skip-permissions`, and a plan and the warning of that mode not at all. `sha2` makes the hooks' hashes,
-and `rustix` waits on several descriptors.
+`--dangerously-skip-permissions`, and a plan not at all. By `agent_setup` and `agent_setup_answer` a person answered
+whether a new repository is trusted: first no, upon which it ended, then yes, to which the mark had to be moved, and
+after that it asked nothing. The warning of that mode was answered only in Claude Code itself, by the person's account
+with the same keys. `sha2` makes the hooks' hashes, and `rustix` waits on several descriptors.

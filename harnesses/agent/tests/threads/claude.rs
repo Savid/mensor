@@ -374,3 +374,131 @@ fn a_helper_whose_start_and_end_no_hook_tells_holds_no_thread_up() {
     let answer = json!({"kind": "turn", "state": "idle", "reply": "A heading"});
     assert_eq!(those(&entries, &answer).len(), 1, "{entries:?}");
 }
+
+/// The answer of a person to what `agent_setup` gave.
+fn choose(s: &Session, asked: &Value, answer: &str) -> Value {
+    let question = &asked["facts"]["question"];
+    let request = json!({"question": question, "answer": answer});
+    s.ask("agent_setup_answer", request)
+}
+
+#[test]
+fn a_person_answers_once_what_claude_asks_before_all_else() {
+    for (says, begins, yes) in [
+        ("trust", "Trust this folder?\n/", "Yes, I trust this folder"),
+        (
+            "bypass",
+            "WARNING: Claude Code running in Bypass Permissions mode\nIn ",
+            "Yes, I accept",
+        ),
+    ] {
+        let mut s = session(says);
+        let request = json!({"agent": "claude", "folder": s.folder()});
+        let refused = s.ask("agent_setup", request.clone());
+        assert_eq!(reason(&refused), "refused", "{refused}");
+        s.ask("stop", json!({}));
+        s.policy = json!({"setup": true}).to_string();
+        let asked = s.ask("agent_setup", request.clone());
+        assert_eq!(reason(&asked), "changed", "{asked}");
+        let asks = &asked["facts"]["asks"][0];
+        assert!(
+            asks["text"].as_str().unwrap().starts_with(begins),
+            "{asked}"
+        );
+        assert_eq!(asks["kind"], "choice");
+        let choices = json!([{"label": "No, exit"}, {"label": yes}]);
+        assert_eq!(asks["choices"], choices);
+        // In no words but its own, and until then it is still asked.
+        assert_eq!(reason(&choose(&s, &asked, "Yes")), "refused");
+        let answered = || std::fs::read_to_string(s.folder().join("answered")).unwrap_or_default();
+        assert_eq!(answered(), "");
+        // A no is an answer too. Then it asks again.
+        let no = choose(&s, &asked, "No, exit");
+        assert_eq!(reason(&no), "done", "{no}");
+        assert_eq!(no["facts"]["works"], false, "{no}");
+        assert_eq!(no["facts"]["chosen"], "No, exit", "{no}");
+        assert_eq!(answered(), "No, exit\n");
+        let asked = s.ask("agent_setup", request.clone());
+        let done = choose(&s, &asked, yes);
+        assert_eq!(reason(&done), "done", "{done}");
+        assert_eq!(done["facts"]["works"], true, "{done}");
+        assert_eq!(answered(), format!("No, exit\n{yes}\n"));
+        assert_eq!(reason(&s.try_start("Echo x")), "refused");
+        let done = s.ask("agent_setup", request);
+        assert_eq!(done["facts"]["works"], true, "{done}");
+    }
+}
+
+/// Its window goes on showing the question, with the mark at the first choice.
+#[test]
+#[cfg(target_os = "linux")]
+fn nothing_was_chosen_once_claude_was_killed_at_its_question() {
+    let mut s = session("trust");
+    s.policy = json!({"setup": true}).to_string();
+    for answer in ["No, exit", "Yes, I trust this folder"] {
+        let request = json!({"agent": "claude", "folder": s.folder()});
+        let asked = s.ask("agent_setup", request);
+        assert_eq!(reason(&asked), "changed", "{asked}");
+        kill(&s.pid("claude --dangerously"));
+        let failed = choose(&s, &asked, answer);
+        assert_eq!(reason(&failed), "error", "{failed}");
+        let begins = "nothing was chosen: it ended";
+        assert!(detail(&failed).starts_with(begins), "{failed}");
+        assert!(!s.folder().join("answered").exists());
+    }
+}
+
+#[test]
+fn what_is_not_seen_from_its_top_is_not_answered_and_a_choice_before_it_is_told() {
+    let mut s = session("tall");
+    s.policy = json!({"setup": true}).to_string();
+    let asked = s.ask(
+        "agent_setup",
+        json!({"agent": "claude", "folder": s.folder()}),
+    );
+    assert_eq!(reason(&asked), "error", "{asked}");
+    assert!(detail(&asked).contains("does not know"), "{asked}");
+    assert!(!s.folder().join("answered").exists());
+
+    let mut s = session("then");
+    s.policy = json!({"setup": true}).to_string();
+    let hidden = s.folder().join("a\u{202e}b");
+    std::fs::create_dir(&hidden).unwrap();
+    let asked = s.ask("agent_setup", json!({"agent": "claude", "folder": hidden}));
+    assert_eq!(reason(&asked), "changed", "{asked}");
+    for shown in [
+        &asked["facts"]["folder"],
+        &asked["facts"]["asks"][0]["text"],
+    ] {
+        assert!(shown.as_str().unwrap().contains("a\\u{202e}b"), "{asked}");
+    }
+    let yes = "Yes, I trust this folder";
+    let next = choose(&s, &asked, yes);
+    assert_eq!(reason(&next), "error", "{next}");
+    let begins = format!("\"{yes}\" was chosen. After that: it asks something");
+    assert!(detail(&next).starts_with(&begins), "{next}");
+    let answered = std::fs::read_to_string(hidden.join("answered")).unwrap();
+    assert_eq!(answered, format!("{yes}\n"));
+}
+
+#[test]
+fn what_claude_asks_next_is_a_question_of_its_own() {
+    let mut s = session("both");
+    s.policy = json!({"setup": true}).to_string();
+    let asked = s.ask(
+        "agent_setup",
+        json!({"agent": "claude", "folder": s.folder()}),
+    );
+    let trusts = "Yes, I trust this folder";
+    let next = choose(&s, &asked, trusts);
+    assert_eq!(reason(&next), "changed", "{next}");
+    assert!(next.to_string().contains("Bypass Permissions"), "{next}");
+    assert_ne!(asked["facts"]["question"], next["facts"]["question"]);
+    // The answer to the one before, come late, is none to this.
+    assert_eq!(reason(&choose(&s, &asked, trusts)), "refused");
+    assert_eq!(reason(&choose(&s, &asked, "No, exit")), "refused");
+    let done = choose(&s, &next, "Yes, I accept");
+    assert_eq!(reason(&done), "done", "{done}");
+    let answered = std::fs::read_to_string(s.folder().join("answered")).unwrap();
+    assert_eq!(answered, "Yes, I trust this folder\nYes, I accept\n");
+}
