@@ -523,8 +523,8 @@ mod tests {
                 ..config()
             });
             let asked = (model.unwrap()).call(request(), Box::new(|_, _| {})).await;
-            let why = "the model could not be reached: its server sent nothing for 300ms";
-            assert_eq!(asked.unwrap_err(), ModelError::new(why));
+            let why = "the model was given up on: its server sent nothing for 300ms";
+            assert_eq!(asked.unwrap_err().message, why);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
     }
@@ -588,7 +588,7 @@ mod tests {
             });
             assert_eq!(
                 error.await.message,
-                "the model could not be reached: none of the answer came for 500ms"
+                "the model was given up on: none of the answer came for 500ms"
             );
         }
     }
@@ -607,7 +607,7 @@ mod tests {
             stall_timeout: Duration::from_millis(200),
             ..config()
         });
-        let why = "the model could not be reached: none of the answer came for 200ms";
+        let why = "the model was given up on: none of the answer came for 200ms";
         assert_eq!(error.await.message, why);
     }
 

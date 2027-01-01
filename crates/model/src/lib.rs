@@ -503,11 +503,13 @@ impl<'a> Exchange<'a> {
                 detail: said(&body),
                 request_id,
                 spent: false,
+                silent: false,
             },
             Answer::Unreachable(detail) => Failure::lost(detail),
             Answer::Silent(detail) => Failure {
                 should_retry: std::mem::replace(&mut self.silent, true).then_some(false),
                 spent: true,
+                silent: true,
                 ..Failure::lost(detail)
             },
             Answer::BrokeOff(detail) => Failure {
@@ -699,6 +701,8 @@ struct Failure {
     /// Whether the model may have spent tokens on it: it began to answer,
     /// or its host stopped waiting.
     spent: bool,
+    /// Whether it was given up as [`Answer::Silent`].
+    silent: bool,
 }
 
 impl Failure {
@@ -711,6 +715,7 @@ impl Failure {
             detail,
             request_id: None,
             spent: false,
+            silent: false,
         }
     }
 
@@ -766,6 +771,7 @@ impl From<Failure> for ModelError {
                  where it points"
             ),
             Some(status) => format!("the model answered {status}: {}", failure.detail),
+            None if failure.silent => format!("the model was given up on: {}", failure.detail),
             None => format!("the model could not be reached: {}", failure.detail),
         };
         if let Some(request_id) = failure.request_id {
@@ -775,6 +781,7 @@ impl From<Failure> for ModelError {
             message: error,
             refused,
             transient,
+            silent: failure.silent,
             retry_after: failure.wait,
         }
     }
@@ -1151,12 +1158,15 @@ mod tests {
         assert!(matches!(exchange.answered(silent()), Next::Again { .. }));
         let lost = Answer::Unreachable("connection reset".into());
         assert!(matches!(exchange.answered(lost), Next::Again { .. }));
+        let Next::Done(Err(error)) = exchange.answered(silent()) else {
+            panic!("a silent model is asked a third time");
+        };
+        // Its server may have taken the request, and begun to answer.
         assert_eq!(
-            exchange.answered(silent()),
-            Next::Done(Err(ModelError::new(
-                "the model could not be reached: nothing came for 600s"
-            )))
+            error.message,
+            "the model was given up on: nothing came for 600s"
         );
+        assert!(error.silent && !error.transient);
     }
 
     #[test]
