@@ -5,8 +5,9 @@ use std::fmt;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
-use crate::api::Meta;
+use crate::api::{Meta, Turn};
 use crate::ledger::Entry;
+use crate::look::Helper;
 use crate::messages::{End, Tail};
 use crate::{LOST_MS, SKEW_MS};
 
@@ -158,6 +159,36 @@ pub(crate) fn settle(entry: &Entry, meta: &Meta, tail: &Tail, now: u64) -> Stand
             State::Archived
         })
     }
+}
+
+/// How a settled thread stands given the threads under it, and when one of them asked for an approval not yet told of. It
+/// does not settle while they work, or once one has woken it: `own` is the turn it runs by the live list, which the
+/// metadata trails. `unsure` is whether more may be under it.
+pub(crate) fn hold(
+    mut stand: Stand,
+    own: Option<&Turn>,
+    helpers: &[Helper],
+    unsure: bool,
+    told: u64,
+) -> (Stand, Option<u64>) {
+    if !stand.state.over() {
+        return (stand, None);
+    }
+    if own.is_none() && helpers.is_empty() {
+        stand.changed |= unsure;
+        return (stand, None);
+    }
+    let asks = helpers
+        .iter()
+        .filter(|h| h.state == State::AwaitingApproval);
+    let asked = asks.map(|h| h.at).max();
+    let asked = asked.filter(|at| own.is_none() && *at > told);
+    let held = Stand {
+        news: asked.is_some(),
+        changed: asked.is_some(),
+        ..Stand::open(own.map_or(State::HelpersWorking, |own| own.state.clone()))
+    };
+    (held, asked)
 }
 
 /// How a turn ended that Amp reports over. An interrupt can end a delivered turn before the agent has said anything.

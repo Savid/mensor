@@ -58,7 +58,7 @@ pub(crate) struct Helper {
     pub state: State,
     pub url: String,
     #[serde(skip)]
-    at: u64,
+    pub at: u64,
 }
 
 /// `failure` of a request about something else than the thread looked at, of which it says nothing.
@@ -110,10 +110,11 @@ impl Amp {
                 (look.helpers, look.unresolved) =
                     under(&self.api, &self.tree, &entry.thread, live, unsure);
                 let own = live.get(&entry.thread).filter(|turn| turn.works());
-                if look.stand.state.over() {
-                    look.stand.changed |= !look.unresolved.is_empty();
-                    hold(&mut look, own, entry.told);
-                }
+                let stand = std::mem::take(&mut look.stand);
+                let unsure = !look.unresolved.is_empty();
+                let (stand, asked) = state::hold(stand, own, &look.helpers, unsure, entry.told);
+                look.stand = stand;
+                look.reported = asked.unwrap_or(reported);
             }
             if look.stand.lost && !meta.archived {
                 tail.missing.clear();
@@ -389,25 +390,6 @@ pub(crate) fn change(entry: &Entry, look: &Look) -> &'static str {
         _ if look.stand.lost => "a thread failed, and a follow-up never arrived",
         _ => "a thread failed; Amp may retry it on its own, and thread_read shows whether it did",
     }
-}
-
-/// Keeps a thread from settling whose own turn is over while threads under it work, or which one has woken: `own` is the
-/// turn it runs by the live list, which the metadata trails.
-fn hold(look: &mut Look, own: Option<&api::Turn>, told: u64) {
-    if own.is_none() && look.helpers.is_empty() {
-        return;
-    }
-    let asks = (look.helpers.iter()).filter(|h| h.state == State::AwaitingApproval);
-    let asked = asks
-        .map(|h| h.at)
-        .max()
-        .filter(|at| own.is_none() && *at > told);
-    look.reported = asked.unwrap_or(look.reported);
-    look.stand = Stand {
-        news: asked.is_some(),
-        changed: asked.is_some(),
-        ..Stand::open(own.map_or(State::HelpersWorking, |own| own.state.clone()))
-    };
 }
 
 /// The threads of `live` under `root`, without itself, and those that may be.

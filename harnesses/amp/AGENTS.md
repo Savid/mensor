@@ -13,7 +13,7 @@ The policy is the caller's: the sandbox, labels, preamble and counts arrive with
 |---|---|
 | `src/lib.rs` | The commands, the policy, the harness the daemon serves: start, send, read, halt, list |
 | `src/look.rs` | One look at a thread, and the wait, which looks until one settles |
-| `src/state.rs` | What a thread does, and how its turn stands by Amp's report and its messages: one function, no requests |
+| `src/state.rs` | What a thread does, and how its turn stands by Amp's report, its messages and the threads under it, with no requests |
 | `src/api.rs` | The Threads API through `curl`: requests by a deadline, retries, statuses |
 | `src/halt.rs` | Stopping threads and all under them: look, interrupt, look again |
 | `src/tree.rs` | Which thread started which, by the parents Amp gives |
