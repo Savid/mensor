@@ -11,7 +11,7 @@ hold a token for that mind, which reaches it and its children: see
 can't read it from the hand's process, but a `docker exec` shell has it.
 
 ```bash
-docker pull ghcr.io/savid/mensor:0.7.0 && docker tag ghcr.io/savid/mensor:0.7.0 mensor-example
+docker pull ghcr.io/savid/mensor:0.8.0 && docker tag ghcr.io/savid/mensor:0.8.0 mensor-example
 # or, from this source: docker build -t mensor-example .
 export COMPOSE_FILE=examples/docker/compose.yaml
 export MENSOR_TOKEN="$(openssl rand -hex 32)"   # the host's: it reaches every mind
