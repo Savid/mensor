@@ -3,7 +3,9 @@
 //! becomes of them.
 
 use std::ffi::OsString;
+use std::fs::Permissions;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,7 +16,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::thread::Thread;
+use crate::thread::{Thread, WHOLE, cap, plain};
 
 /// The hooks: Codex's name of each, and the one its settings use for its trust.
 const HOOKS: [(&str, &str); 6] = [
@@ -29,7 +31,7 @@ const HOOKS: [(&str, &str); 6] = [
 const HOOK_S: u64 = 5;
 /// How long a hook tries to tell, and the daemon to hear it.
 const TELL: Duration = Duration::from_secs(1);
-/// The most a hook may say: a patch, or what a command wrote.
+/// The most a hook may say. Of more, as of a command that wrote a lot, each text is cut first.
 const SAID_MAX: u64 = 16 * 1024 * 1024;
 
 /// Codex's settings for one start: at each hook it runs `command`. Codex runs only a hook whose hash its settings trust,
@@ -55,17 +57,41 @@ pub(crate) fn settings(command: &str) -> Vec<String> {
     settings
 }
 
-/// What Codex runs as a hook: hands on what it is given to the daemon at `socket`. It prints nothing and never fails, so
+/// What Codex runs as a hook: hands on what it is given to the daemon at `socket`, after the `number` of the terminal that
+/// Codex runs in. It prints nothing and never fails, so
 /// that it has no say in what Codex does.
-pub fn tell(socket: Option<OsString>) {
+pub fn tell(socket: Option<OsString>, number: Option<OsString>) {
     let told = || -> std::io::Result<()> {
         let mut said = Vec::new();
         std::io::stdin().read_to_end(&mut said)?;
+        if said.len() as u64 > SAID_MAX {
+            said = cut(&said)?;
+        }
         let mut daemon = UnixStream::connect(socket.unwrap_or_default())?;
         daemon.set_write_timeout(Some(TELL))?;
+        daemon.write_all(number.unwrap_or_default().as_encoded_bytes())?;
+        daemon.write_all(b"\n")?;
         daemon.write_all(&said)
     };
     let _ = told();
+}
+
+/// What a hook says, with its long texts cut as the record cuts them.
+fn cut(said: &[u8]) -> serde_json::Result<Vec<u8>> {
+    let mut said: Value = serde_json::from_slice(said)?;
+    for name in [
+        "prompt",
+        "tool_input",
+        "tool_response",
+        "last_assistant_message",
+    ] {
+        // So that the record does not cut it again.
+        let (text, cut) = cap(&plain(&said[name]), WHOLE - 100);
+        if cut {
+            said[name] = json!(text);
+        }
+    }
+    serde_json::to_vec(&said)
 }
 
 /// The session's threads, which the hooks keep up to date from a thread of their own.
@@ -80,6 +106,7 @@ impl Desk {
     pub(crate) fn open(socket: &Path) -> std::io::Result<Desk> {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket)?;
+        std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
         let (news, bell) = UnixStream::pair()?;
         news.set_nonblocking(true)?;
         bell.set_nonblocking(true)?;
@@ -88,8 +115,8 @@ impl Desk {
         std::thread::spawn(move || {
             // One after the other, as they came: a step ends after it began.
             for hook in listener.incoming().flatten() {
-                if let Some(said) = said(&hook) {
-                    hear(&said, &heard);
+                if let Some((number, said)) = said(&hook) {
+                    hear(number, &said, &heard);
                     let _ = (&bell).write(&[0]);
                 }
             }
@@ -119,25 +146,28 @@ fn lock(threads: &Mutex<Vec<Thread>>) -> MutexGuard<'_, Vec<Thread>> {
     threads.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a hook says, whole; nothing if it is not JSON.
-fn said(hook: &UnixStream) -> Option<Value> {
+/// The number of the terminal a hook speaks of, and what it says, whole; nothing if it is not JSON.
+fn said(hook: &UnixStream) -> Option<(usize, Value)> {
     hook.set_read_timeout(Some(TELL)).ok()?;
-    let mut said = Vec::new();
-    hook.take(SAID_MAX).read_to_end(&mut said).ok()?;
-    serde_json::from_slice(&said).ok()
+    let mut said = String::new();
+    hook.take(2 * SAID_MAX).read_to_string(&mut said).ok()?;
+    let (number, said) = said.split_once('\n')?;
+    Some((number.parse().ok()?, serde_json::from_str(said).ok()?))
 }
 
-/// Hands what a hook said to its thread.
-fn hear(said: &Value, threads: &Mutex<Vec<Thread>>) {
-    let id = said["session_id"].as_str().unwrap_or_default();
+/// Hands what a hook said to the thread whose Codex runs in the terminal `number`.
+fn hear(number: usize, said: &Value, threads: &Mutex<Vec<Thread>>) {
     let mut threads = lock(threads);
-    // The one that is being started has no id until its first hook gives it.
-    let known = threads.iter().position(|t| t.id == id);
-    let at = known.or_else(|| threads.iter().rposition(|t| t.id.is_empty()));
-    if let Some(thread) = at.map(|at| &mut threads[at])
-        && thread.terminal.is_some()
-    {
-        id.clone_into(&mut thread.id);
-        thread.hear(said);
+    let Some(thread) = (threads.iter_mut()).find(|t| t.number == number && t.terminal.is_some())
+    else {
+        return;
+    };
+    // A new one has no id until its first hook, which tells of its prompt, gives it.
+    if thread.id.is_empty() {
+        said["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .clone_into(&mut thread.id);
     }
+    thread.hear(said);
 }

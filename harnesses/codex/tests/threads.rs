@@ -48,6 +48,13 @@ impl Session {
         session
     }
 
+    /// Puts `script` in the place of its tty-harness.
+    fn exchange(&self, script: &str) {
+        let link = self.dir.path().join("tty-harness");
+        let write = "printf %s \"$1\" >\"$2.new\" && chmod 700 \"$2.new\" && mv \"$2.new\" \"$2\"";
+        sh(write, script, &link);
+    }
+
     fn folder(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }
@@ -224,22 +231,17 @@ fn codex_killed_from_outside_takes_its_commands_along_and_the_thread_goes_on() {
     s.start(&format!("Run {BEAT} sleep 60"));
     s.wait_ms(1000);
     assert!(s.beats());
-    kill(&s.pid("codex --remote"));
+    kill(&s.pid("codex --dangerously"));
     let failed = s.wait();
     assert_eq!(state(&failed), "error", "{failed}");
     assert!(!s.beats());
     // Between turns, the next message finds out.
     s.send("Echo one");
     assert!(view(&s.wait()).ends_with("Echo one"));
-    kill(&s.pid("codex --remote"));
+    kill(&s.pid("codex --dangerously"));
     let on = s.send("Echo two");
     assert_eq!(reason(&on), "done", "{on}");
     assert!(view(&s.wait()).ends_with("Echo two"));
-    // The server behind the window has all that Codex does.
-    s.send("Run sleep 60");
-    kill(&s.pid("codex app-server --listen unix"));
-    let failed = s.wait();
-    assert_eq!(state(&failed), "error", "{failed}");
 }
 
 /// Enter takes the first answer.
@@ -293,19 +295,14 @@ fn a_look_that_fails_ends_nothing() {
     s.start(&format!("Run {BEAT} sleep 4"));
     s.wait_ms(1000);
     let program = Path::new(BIN).with_file_name("tty-harness");
-    let link = s.dir.path().join("tty-harness");
-    let tty = |script: String| {
-        let write = "rm \"$2\" && printf %s \"$1\" >\"$2\" && chmod 700 \"$2\"";
-        sh(write, &script, &link);
-    };
-    tty(format!(
+    s.exchange(&format!(
         "#!/bin/sh\ncase \"$*\" in *request*) exit 1;; esac\nexec '{}' \"$@\"\n",
         program.display()
     ));
     let read = s.read();
     assert_eq!(reason(&read), "error", "{read}");
     assert!(s.beats());
-    tty(format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+    s.exchange(&format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
     assert_eq!(reason(&s.wait()), "done");
 }
 
@@ -355,28 +352,81 @@ fn a_helper_at_its_second_task_is_waited_for() {
     assert_eq!(state(&early), "helpers_working");
 }
 
-/// No hook tells of it.
+impl Session {
+    /// The agents under the first thread.
+    fn agents(&self) -> Vec<Value> {
+        let read = self.read();
+        read["facts"]["agents"].as_array().unwrap().clone()
+    }
+}
+
+/// No hook tells of its end, but the one of the call that interrupts it does. One of its steps is told of after that.
 #[test]
-fn a_helper_that_was_interrupted_is_not_waited_for() {
+fn an_agent_that_another_interrupts_is_not_waited_for() {
     let s = Session::new();
-    s.start("Cut");
+    let thread = s.start("Family")["facts"]["thread"].clone();
+    assert_eq!(state(&s.wait()), "idle");
+    let agents = s.agents();
+    assert_eq!(agents[0]["name"], "/root/one");
+    assert_eq!(agents[0]["under"], thread);
+    assert_eq!(agents[1]["name"], "/root/one/two");
+    assert_eq!(agents[1]["under"], agents[0]["agent"]);
+    assert_eq!(agents[1]["state"], "interrupted");
+    let told = those(
+        &s.record(20_000),
+        &json!({"kind": "agent", "agent": agents[1]["agent"]}),
+    )
+    .len();
+    assert_eq!(told, 1);
+}
+
+/// Agents asked for at once can not be told apart, and a call that failed is none's.
+#[test]
+fn who_started_an_agent_is_said_only_if_it_is_sure() {
+    let s = Session::new();
+    let thread = s.start("Pair")["facts"]["thread"].clone();
+    assert_eq!(state(&s.wait()), "idle");
+    s.send("Delegate");
+    s.wait();
+    let agents = s.agents();
+    let named: Vec<_> = agents.iter().map(|a| a["name"].as_str()).collect();
+    let [asks, inner, next, one] =
+        ["/root/asks", "/root/asks/in", "/root/next", "/root/one"].map(Some);
+    assert_eq!(
+        named,
+        [asks, None, None, None, None, inner, next, one],
+        "{agents:#?}"
+    );
+    let under: Vec<_> = agents.iter().map(|a| &a["under"]).collect();
+    let (null, asks) = (&Value::Null, &agents[0]["agent"]);
+    let by = &thread;
+    assert_eq!(under, [by, by, by, null, null, asks, by, by]);
+}
+
+#[test]
+fn a_thread_that_codex_s_window_starts_is_an_agent_under_its_own() {
+    let s = Session::new();
+    let thread = s.start("Beside")["facts"]["thread"].clone();
+    s.until_helpers_work();
     let done = s.wait();
     assert_eq!(state(&done), "idle", "{done}");
-    assert_eq!(
-        s.read()["facts"]["agents"][0]["state"],
-        "interrupted",
-        "{done}"
-    );
+    assert!(view(&done).ends_with("started it"));
+    assert_eq!(s.agents()[0]["name"], "side");
+    let entries = s.record(1000);
+    let replies = those(&entries, &json!({"reply": "SIDE"}));
+    assert_eq!(replies.len(), 1);
+    let whose = json!({"agent": replies[0]["agent"], "under": thread, "task": "the task"});
+    assert_eq!(those(&entries, &whose).len(), 1);
 }
 
 impl Session {
-    /// The first thread's record, read in pages of `most` entries.
-    fn record(&self, most: u32) -> Vec<Value> {
+    /// The first thread's record, read in pages of `bytes`.
+    fn record(&self, bytes: u32) -> Vec<Value> {
         let mut entries = Vec::new();
         loop {
             let page = self.ask(
                 "thread_record",
-                json!({"thread": self.thread.get(), "after": entries.len(), "entries": most}),
+                json!({"thread": self.thread.get(), "after": entries.len(), "bytes": bytes}),
             );
             assert_eq!(reason(&page), "done", "{page}");
             entries.extend(page["facts"]["entries"].as_array().unwrap().iter().cloned());
@@ -402,7 +452,7 @@ fn the_record_holds_every_step_whole_and_in_order() {
     s.wait();
     s.send("Run head -c 20000 /dev/zero | tr '\\0' x");
     s.wait();
-    let entries = s.record(50);
+    let entries = s.record(5000);
     let numbers: Vec<_> = entries.iter().map(|e| e["n"].as_u64().unwrap()).collect();
     assert!(numbers.into_iter().eq(1..=entries.len() as u64));
     let done = those(&entries, &json!({"kind": "step", "state": "done"}));
@@ -413,49 +463,71 @@ fn the_record_holds_every_step_whole_and_in_order() {
     assert_eq!(done[120]["result"].as_str().unwrap().len(), 20_000);
     let turns = those(&entries, &json!({"kind": "turn", "state": "idle"}));
     assert_eq!(turns[0]["reply"], "counted");
-    assert_eq!(s.record(1000), entries);
+    assert_eq!(s.record(1), entries);
+}
+
+/// The ends of the turns of `agent`, or of the thread.
+fn ends(entries: &[Value], agent: &Value) -> Vec<String> {
+    let turns = those(entries, &json!({"kind": "turn", "agent": agent}));
+    let states = turns.iter().map(|e| e["state"].as_str().unwrap());
+    states
+        .filter(|s| *s != "working")
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
-fn a_halt_of_one_agent_ends_what_it_started_and_no_other() {
+#[cfg(target_os = "linux")]
+fn a_turn_is_recorded_to_end_once() {
     let s = Session::new();
-    let thread = s.start("Family")["facts"]["thread"].clone();
+    s.start("Run sleep 60");
     s.wait_ms(1000);
-    let read = s.read();
-    assert_eq!(read["facts"]["state"], "helpers_working", "{read}");
-    let agents = read["facts"]["agents"].as_array().unwrap();
-    let [one, two, three] = &agents[..] else {
-        panic!("{read}")
-    };
-    assert_eq!(one["name"], "/root/one");
-    assert_eq!(
-        [&one["under"], &two["under"], &three["under"]],
-        [&thread, &one["agent"], &thread]
-    );
-    let beats = |name: &str| {
-        let beat = || std::fs::read(s.folder().join(name)).unwrap();
-        let last = beat();
-        std::thread::sleep(Duration::from_millis(400));
-        beat() != last
-    };
-    assert!(beats("beat-two") && beats("beat-three"));
+    kill(&s.pid("codex --dangerously"));
+    assert_eq!(state(&s.wait()), "error");
+    assert_eq!(ends(&s.record(20_000), &Value::Null), ["error"]);
+    // Here only an agent under it is cut short.
+    s.send("Delegate");
+    s.until_helpers_work();
+    kill(&s.pid("codex --dangerously"));
+    let failed = s.wait();
+    assert_eq!(state(&failed), "error", "{failed}");
+    let entries = s.record(20_000);
+    assert_eq!(ends(&entries, &Value::Null), ["error", "idle"]);
+    assert_eq!(ends(&entries, &s.agents()[0]["agent"]), ["interrupted"]);
+}
 
-    let halt = |agent: &Value| s.ask("thread_halt", json!({"thread": thread, "agent": agent}));
-    let halted = halt(&one["agent"]);
-    assert_eq!(reason(&halted), "done", "{halted}");
-    assert_eq!(
-        halted["facts"]["interrupted"],
-        json!([one["agent"], two["agent"]])
-    );
-    assert!(!beats("beat-two") && beats("beat-three"));
-    assert_eq!(s.read()["facts"]["helpers"], json!([three["agent"]]));
-    assert_eq!(reason(&halt(&json!("nobody"))), "refused");
+/// A hook's reader takes only so much.
+#[test]
+fn a_step_with_a_huge_result_is_recorded_with_that_cut() {
+    let s = Session::new();
+    s.start("Run head -c 17000000 /dev/zero | tr '\\0' x");
+    s.wait();
+    let entries = s.record(20_000);
+    let done = those(&entries, &json!({"kind": "step", "state": "done"}));
+    let result = done[0]["result"].as_str().unwrap();
+    assert!(result.contains("[… 16970100 characters cut …]"));
+}
 
-    let entries = s.record(3);
-    let cut = those(&entries, &json!({"state": "interrupted"}));
-    assert_eq!(cut.len(), 2);
-    let tasks = those(&entries, &json!({"task": "the first task"}));
-    assert_eq!(tasks[0]["agent"], one["agent"]);
+/// Its terminal hangs, or its client fails.
+#[test]
+fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
+    for broken in ["exec sleep 60", "exit 1"] {
+        let s = Session::linked();
+        s.start("Run sleep 60");
+        s.start("Run sleep 2; echo two");
+        let program = Path::new(BIN).with_file_name("tty-harness");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *terminal-1*request*) {broken};; esac\nexec '{}' \"$@\"\n",
+            program.display()
+        );
+        s.exchange(&script);
+        let asked = Instant::now();
+        let done = s.wait();
+        assert!(asked.elapsed() < Duration::from_secs(20), "{broken}");
+        assert_eq!(reason(&done), "done", "{done}");
+        assert!(view(&done).ends_with("two"), "{done}");
+        assert!(done["facts"]["threads"][0]["unseen"].is_string(), "{done}");
+    }
 }
 
 /// A reply gives ten at most.

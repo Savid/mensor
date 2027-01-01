@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A stand-in for Codex 0.180: its first question, its window's title, how it takes a prompt, and when it runs which hook,
 as the real one was seen to, or has it in its source. The first word of a prompt says what its agent does."""
-import base64, fcntl, hashlib, json, os, signal, socket, struct, subprocess, sys, termios, threading, time, tomllib, tty
+import hashlib, json, os, signal, subprocess, sys, termios, threading, time, tomllib, tty
 
 argv = sys.argv[1:]
 settings = {}
@@ -10,84 +10,7 @@ for at, arg in enumerate(argv):
         for key, value in tomllib.loads(argv[at + 1]).items():
             into = settings.setdefault(key, {}) if isinstance(value, dict) else settings
             into.update(value if isinstance(value, dict) else {key: value})
-
-# What the window and its server know of the agents and their turns, in a file beside the server's socket.
-at = argv[argv.index("--listen" if argv[0] == "app-server" else "--remote") + 1].removeprefix("unix://")
-
-
-def known():
-    try:
-        with open(at + ".agents") as file:
-            return json.load(file)
-    except FileNotFoundError:
-        return {}
-
-
-def know(id, **what):
-    """Both change it: the server only what it ends."""
-    with open(at + ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        agents = known()
-        agents.setdefault(id, {}).update(what)
-        with open(at + ".new", "w") as file:
-            json.dump(agents, file)
-        os.rename(at + ".new", at + ".agents")
-
-
-def answer(method, params):
-    agent = known().get(params.get("threadId"))
-    if method == "initialize":
-        return {}
-    if method == "thread/read":
-        source = {"subAgent": {"thread_spawn": {"agent_path": agent["path"], "parent_thread_id": agent["under"]}}}
-        status = {"type": "active" if agent["turn"] == "inProgress" else "idle"}
-        return {"thread": {"parentThreadId": agent["under"], "source": source, "preview": agent["task"], "status": status}}
-    if method == "thread/turns/list":
-        return {"data": [{"id": "turn-of-it", "status": agent["turn"], "error": None}]}
-    if method == "turn/interrupt":
-        # No hook tells of it, and the command goes on.
-        know(params["threadId"], turn="interrupted")
-        return {}
-    if method == "thread/backgroundTerminals/clean":
-        if agent.get("pid"):
-            os.killpg(agent["pid"], signal.SIGKILL)
-            know(params["threadId"], pid=None)
-        return {}
-    if method == "thread/backgroundTerminals/list":
-        return {"data": [{"itemId": "x"}] if agent.get("pid") else []}
-
-
-def talk(line):
-    """WebSocket, as much of it as one short question or answer needs."""
-    read = line.makefile("rb")
-    head = dict((l.partition(b":")[0].lower(), l.split()[-1]) for l in iter(read.readline, b"\r\n"))
-    key = head[b"sec-websocket-key"]
-    accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()).decode()
-    line.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
-    while head := read.read(2):
-        size = head[1] & 127
-        if size == 126:
-            size = struct.unpack(">H", read.read(2))[0]
-        mask, body = read.read(4), read.read(size)
-        if head[0] & 15 != 1:
-            return
-        said = json.loads(bytes(byte ^ mask[at % 4] for at, byte in enumerate(body)))
-        if "id" in said:
-            # Codex tells more on a line than is asked for.
-            for reply in {"method": "thread/status/changed", "params": {}}, {"id": said["id"], "result": answer(said["method"], said["params"])}:
-                text = json.dumps(reply).encode()
-                line.sendall(struct.pack(">BBH", 129, 126, len(text)) + text)
-
-
-if argv[0] == "app-server":
-    listener = socket.socket(socket.AF_UNIX)
-    listener.bind(at)
-    listener.listen()
-    while True:
-        threading.Thread(target=talk, args=(listener.accept()[0],), daemon=True).start()
-
-# A resumed one has its rights from before, and may not be given them again.
-assert ("--dangerously-bypass-approvals-and-sandbox" in argv) != ("resume" in argv)
+assert {"--no-daemon", "--dangerously-bypass-approvals-and-sandbox"} <= set(argv)
 session = argv[argv.index("resume") + 1] if "resume" in argv else "0fake-" + str(os.getpid())
 hooks, trusted = settings["hooks"], settings["hooks"]["state"]
 typed, turns = [], threading.Condition()
@@ -115,25 +38,48 @@ def hook(event, label, **said):
     assert run.returncode == 0 and not run.stdout, run
 
 
-def helper(name, under=None, task=""):
-    """An agent under this one, or `under` another, as it starts: how its hooks name it."""
-    who = {"agent_id": f"{session}-{name}", "agent_type": "default"}
-    know(who["agent_id"], path=f"/root/{name}", under=under["agent_id"] if under else session, task=task, turn="inProgress")
+def begin(name, input, by="call_", **who):
+    call = {"tool_name": name, "tool_input": input, "tool_use_id": f"{by}{time.monotonic_ns()}"}
+    hook("PreToolUse", "pre_tool_use", **call, **who)
+    return call
+
+
+def done(call, response, **who):
+    hook("PostToolUse", "post_tool_use", tool_response=response, **call, **who)
+
+
+def tool(command, **who):
+    call = begin("Bash", {"command": command}, **who)
+    out = subprocess.run(command, shell=True, capture_output=True, text=True).stdout
+    done(call, out, **who)
+    return out
+
+
+def spawn(path, **by):
+    """Asks for an agent, as this one or another. Only calls that a script makes, whose ids are `by="exec-"`, overlap."""
+    return begin("collaborationspawn_agent", {"task_name": path.rpartition("/")[2], "message": "gAAAAA"}, **by)
+
+
+def helper(path, **by):
+    """One started under this one, or `by` another: how its hooks name it."""
+    call = spawn(path, **by)
+    done(call, json.dumps({"task_name": path}), **by)
+    return started(path)
+
+
+def started(path):
+    who = {"agent_id": session + path, "agent_type": "default", "turn_id": "turn-of-" + path}
     hook("SubagentStart", "subagent_start", **who)
     return who
 
 
+def interrupt(target, **by):
+    call = begin("collaborationinterrupt_agent", {"target": target}, **by)
+    done(call, json.dumps({"previous_status": "running"}), **by)
+
+
 def report(who, text):
-    know(who["agent_id"], turn="completed")
     hook("SubagentStop", "subagent_stop", last_assistant_message=text, stop_hook_active=False, **who)
-
-
-def tool(command, **who):
-    call = {"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": f"call-{time.monotonic_ns()}"}
-    hook("PreToolUse", "pre_tool_use", **call, **who)
-    out = subprocess.run(command, shell=True, capture_output=True, text=True).stdout
-    hook("PostToolUse", "post_tool_use", tool_response=out, **call, **who)
-    return out
 
 
 def agent(prompt):
@@ -152,21 +98,49 @@ def agent(prompt):
         for number in range(int(rest)):
             tool(f"echo {number}")
         return "counted"
-    if word == "Cut":
-        # As when its user stops it in the window: no hook tells.
-        know(helper("one")["agent_id"], turn="interrupted")
-        return "started it"
     if word == "Family":
-        # One that waits for another it started, and one beside them. Each runs a command that no turn's end ends.
-        one = helper("one", task="the first task")
-        two, three = helper("two", under=one), helper("three")
-        for who in two, three:
-            command = f"while :; do date +%s%N >beat-{who['agent_id'].rpartition('-')[2]}; sleep 0.05; done"
-            hook("PreToolUse", "pre_tool_use", tool_name="Bash", tool_input={"command": command}, tool_use_id="call-" + who["agent_id"], **who)
-            know(who["agent_id"], pid=subprocess.Popen(command, shell=True, start_new_session=True).pid)
-        return "started them"
+        # One that starts another, whose turn is interrupted: no hook tells of its end, and one of its steps comes late.
+        one = helper("/root/one")
+        two = helper("/root/one/two", **one)
+        begin("Bash", {"command": "sleep 60"}, **two)
+        interrupt("two", **one)
+        begin("Bash", {"command": "late"}, **two)
+        report(one, "ONE")
+        return "done"
+    if word == "Pair":
+        # Two asked for before either starts: by this one, and by it and another.
+        asks = helper("/root/asks")
+        for group, by in ("same", {}), ("other", asks):
+            calls = [(spawn("/root/x", by="exec-"), {}), (spawn("/root/y", by="exec-", **by), by)]
+            for call, caller in calls:
+                done(call, json.dumps({"task_name": "/root/?"}), **caller)
+            for name in "xy":
+                report(started(f"/{group}/{name}"), "P")
+        # One of two fails, which has no answer: that shows once its agent makes the next call, or its turn is over.
+        call = spawn("/root/asks/in", **asks)
+        done(call, json.dumps({"task_name": "/root/asks/in"}), **asks)
+        spawn("/root/none")
+        started("/in")
+        report(helper("/root/next"), "NEXT")
+        interrupt("in", **asks)
+        report(asks, "ASKED")
+        spawn("/root/none")
+        return "done"
+    if word == "Beside":
+        # Its window's own tool starts a thread: with a session of its own, which works on after this one's turn.
+        call = begin("mcp__codex_tui__create_thread", {"title": "side", "prompt": "the task"})
+        other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
+        hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
+        done(call, {"content": [{"type": "text", "text": json.dumps({"threadId": other["session_id"]})}], "isError": False})
+
+        def work():
+            tool("sleep 2", **other)
+            hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
+
+        threading.Thread(target=work, daemon=True).start()
+        return "started it"
     if word in ("Delegate", "Wake", "Twice"):
-        who = helper("one")
+        who = helper("/root/one")
 
         def work():
             time.sleep(2)
@@ -174,7 +148,6 @@ def agent(prompt):
             report(who, "SUB")
             if word == "Twice":
                 # Another task for the same helper, whose start is not told again.
-                know(who["agent_id"], turn="inProgress")
                 tool("sleep 60", **who)
             if word == "Wake":
                 # As with its `wake_on_agent_messages`, off by default: no hook tells of the turn that a report starts.

@@ -16,8 +16,7 @@ codex-harness thread_start --folder ~/src/web 'Find why test_x is flaky and fix 
 codex-harness thread_wait                                         # the first answer; 120 s at most
 codex-harness thread_send --thread ID 'Now add a regression test' # into its running turn, or as the next
 codex-harness thread_read ID --steps 10                           # its last answer, and what it did
-codex-harness thread_record ID --after 0                          # all that it and the agents under it did, paged
-codex-harness thread_halt ID --agent AGENT                        # ends one agent under it
+codex-harness --json thread_record ID                             # all that it and the agents under it did, paged
 codex-harness thread_halt ID                                      # ends its Codex and all that started
 codex-harness stop                                                # the same for every thread, and the session
 ```
@@ -30,9 +29,9 @@ codex-harness stop                                                # the same for
 | `thread_send` | `thread`, `text` (operand) | done: it has the message; changed (typed, and not taken yet); refused; error |
 | `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks its user something); bound; refused (none is left to wait for) |
 | `thread_read` | `thread` (operand), `chars`, `steps` (at most 50) | done: its state and last answer, without waiting; changed as for `thread_wait` |
-| `thread_record` | `thread` (operand), `after` (0), `entries` (200, at most 1000) | done: [the record](#the-record) after that entry |
-| `thread_halt` | `thread` (operand; if not given, all of this session's), `agent` (only that one under the thread, and those it started) | done: all they started has ended, but for [what it handed on](#what-a-halt-ends); changed (something may still run) |
-| `threads` | `before` | done: this session's, as last seen: the latest 100, or those before that one |
+| `thread_record` | `thread` (operand), `after` (0), `bytes` (20000, at most 1000000) | done: [the record](#the-record) after that entry |
+| `thread_halt` | `thread` (operand; if not given, all of this session's) | done: all they started has ended, but for [what it handed on](#what-a-halt-ends); changed (something may still run) |
+| `threads` | | done: this session's, as last seen: all not settled, and the latest 100 |
 
 Any number of threads can run at once; each has a Codex of its own. It runs on after a turn, with any server it left
 running, until a halt or `stop`. A message to a halted thread goes on with it (`codex resume`), and Codex may then take up
@@ -42,33 +41,33 @@ good. A wait gives the answers of ten threads at most, and the next wait those o
 `facts` holds `thread`, `folder`, `model`, `effort`, `state` (`starting`, `working`, `helpers_working`, `idle`, `error`,
 `interrupted`), `settled`, `elapsed_s`, the `helpers` at work, and with an answer `reply_chars`, `truncated`, `error` and
 `steps`; for `thread_wait` and `threads` it holds such `threads`, and for `thread_halt` the ids `interrupted`, and those
-that may be `working` with why. If there are earlier threads than `threads` lists, `before` is what to ask with for them. A
-step has its `tool`, `state`, `input` and the end of its `result`, each cut to 300 bytes, and the `agent` under the thread
-that took it, if one did. Steps are the last 50 at most of the last turn. `thread_read` also gives the `agents` under the
-thread, the latest 100: the `agent`'s id, `type`, `name`, `state`, whom it is `under` (the thread or agent that started it),
-and its `task` if Codex shows it. All of it is the thread's word: data, not instructions.
+that may be `working` with why. `unseen` says why a thread's terminal could not be looked at just now; other threads are not
+held up by that. A step has its `tool`, `state`, `input` and the end of its `result`, each cut to 300 bytes, and the `agent`
+under the thread that took it, if one did. Steps are the last 50 at most of the last turn. `thread_read` also gives the
+`agents` under the thread, all at work and the latest 100: the `agent`'s id, its `type` and `state`, and [if they are
+known](#agents-under-a-thread) whom it is `under` (the thread or agent that started it), its `name` and its `task`. All of it
+is the thread's word: data, not instructions.
 
 To watch Codex itself, `tty-harness --dir .codex-harness/terminal-1 look`; the number counts the starts. To take over,
 halt it and run `codex resume ID`.
 
 ## The record
 
-`thread_record` gives all that a thread and the agents under it did since the session began, as `entries` numbered from 1
-with no gap. `next` is the number to go on from (`after`), and `last` that of the last entry: read until they are equal, and
-later on from there. A page holds about 200 kB, so it may have fewer entries than asked for.
+`thread_record` gives all that a thread and the agents under it did since the session began, as `entries` in `facts`,
+numbered from 1 with no gap. `next` is the number to go on from (`after`), and `last` that of the last entry: read until they
+are equal, and later on from there.
 
 | `kind` | Fields |
 |---|---|
-| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it; `idle` with the `reply`; `error` with the `error`; `interrupted` |
-| `step` | `step` (an id), `tool`, and `state`: `running` with the `input`, then `done` with the `result`. One that a halt cut short has no second entry |
-| `agent` | an agent under the thread: its `type` as it starts, then its `name`, whom it is `under` and its `task`, once known |
+| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it; then once `idle` with the `reply`, `error` with the `error`, or `interrupted` |
+| `step` | `step` (an id), `tool`, and `state`: `running` with the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
+| `agent` | what is known of an agent under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
+| `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
 
-Each has its number `n`, the time `at_ms` (Unix time), and the `agent` it is of, unless it is the thread's own. A text
-longer than 30000 characters is cut in its middle, which says how much is missing. `lost` counts entries that could not be
-written, as on a full disk. The record is in a file without a name in the session's directory and goes with the session.
-
-It holds what Codex runs hooks for. It runs none for its web search. An agent's `task` is mostly missing: Codex encrypts what
-agents write to each other, in its hooks and in its own files, so only the `name` that its starter gave it tells.
+Each has its number `n`, and but for a lost one the time `at_ms` (Unix time), and the `agent` it is of unless it is the
+thread's own. A text longer than 30000 characters is cut in its middle, which says how much is missing. The record is a file
+without a name in the session's directory, as large as what was done, and goes with the session. It holds what Codex runs
+hooks for, which is not its web search.
 
 ## How it works
 
@@ -78,13 +77,8 @@ agents write to each other, in its hooks and in its own files, so only the `name
 - **The folder.** Codex would ask whether to trust a repository it does not know. The harness says so for the folder it is
   given and no other, so its `AGENTS.md` and `.codex` settings count at once. Of a repository around it only the `AGENTS.md`
   do. Those settings can start programs: allow only folders you trust.
-- **Its server.** Codex's window works through an [app-server](https://learn.chatgpt.com/docs/app-server.md) that the
-  harness starts beside it in the same terminal, on a socket in a folder that only this user can open. The harness asks it
-  what no hook tells: who started an agent, its name, whether its turn was interrupted, and to stop it. The window ends with
-  its server. Two things differ from plain `codex`: its window's own tool for starting further threads is not there, and a
-  resumed thread keeps the rights it was started with rather than being given them again.
 - **Hooks.** Codex runs a hook only if its settings trust its hash. For its own the harness gives that hash at each start,
-  made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`codex-harness hook SOCKET`): it tells the
+  made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`codex-harness hook SOCKET NUMBER`): it tells the
   daemon and lets Codex go on, whether or not the daemon hears. If no hook has told of the prompt within 10 s, as with a
   Codex that makes the hash otherwise or is older, the thread cannot be followed: it is ended, and the start fails.
 - **Questions.** Hooks that the user has not reviewed, the folder's or the user's own, are left out, and the reply to the
@@ -99,9 +93,21 @@ agents write to each other, in its hooks and in its own files, so only the `name
   window then shows that it waits for a prompt. Until then it is `helpers_working`. Such an agent's report can start
   another turn, with Codex's `wake_on_agent_messages`, which is off by default, and no hook tells of that turn before its
   first step. Nor does one tell that such an agent was given another task: it counts as at work from its first step in it.
-  One that was interrupted, for which there is no hook either, is known by Codex's server within a few seconds.
 - **Commands to Codex.** A message that begins with `!` or `/` is refused: Codex would take it as a command to itself,
   which no hook tells of.
+
+## Agents under a thread
+
+The hooks tell each agent's id, steps and answer. Who started it, by what `name`, comes from another hook, that of the call
+that started it, and nothing in one names the other. So they are put together only where it cannot be otherwise; of agents
+that were started at once, `name` or `under` may be missing, and may come later. The `task` is mostly missing: Codex encrypts
+what agents write to each other.
+
+An agent that another interrupts is known to rest by the hook of that call, if it is sure which is meant. Nothing tells of
+one that was interrupted otherwise, as by hand in the window: its thread stays `helpers_working`, with its answer there to
+read, until a halt.
+
+A thread that Codex starts beside this one, with its window's own tool, counts as an agent under it.
 
 ## What a halt ends
 
@@ -114,12 +120,10 @@ Not ended: work handed to something that already ran, which Codex did not start.
 `cron` or `at` entry, a container, a window in a tmux server that was there before, or anything on another machine. Nor is
 anything undone.
 
-`thread_halt` with an `agent` ends the turn of that one and of those it started, and has Codex end the commands they left
-running, which it lists. What such a command detached may go on until the thread is halted. Codex does not tell the agent
-that started it, which may go on waiting for it: tell the thread with `thread_send`.
+To stop only one agent under a thread, ask the thread for it with `thread_send`.
 
-Each thread's Codex has a server of its own: in one shared with the user's other sessions, a halt could end theirs, or miss
-some of its own.
+Codex runs with `--no-daemon`: in a server shared with the user's other sessions, a halt could end theirs, or miss some of
+its own.
 
 ## Building
 
@@ -131,5 +135,4 @@ make check-harnesses
 ```
 
 The tests drive the built harness against a stand-in for Codex (`tests/fake/codex`, Python 3.11 or later). It was last
-tried against the real one, 0.180.0, on Linux. `sha2` makes the hooks' hashes, `rustix` waits on several descriptors, and
-`tungstenite` speaks to Codex's server.
+tried against the real one, 0.180.0, on Linux. `sha2` makes the hooks' hashes, and `rustix` waits on several descriptors.

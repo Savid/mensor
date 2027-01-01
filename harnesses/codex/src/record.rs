@@ -2,16 +2,13 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-
-/// The most bytes of a page, unless its first entry alone has more.
-const PAGE: usize = 200_000;
 
 /// Where every thread's entries are kept: a file without a name, which goes with the daemon.
 #[derive(Clone, Debug)]
@@ -29,6 +26,7 @@ impl Log {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)?;
         std::fs::remove_file(path)?;
         Ok(Log {
@@ -42,10 +40,8 @@ impl Log {
 #[derive(Debug)]
 pub(crate) struct Record {
     log: Log,
-    /// Where each is in the log, and its bytes.
+    /// Where each is in the log, and its bytes: none if it could not be written.
     entries: Vec<(u64, usize)>,
-    /// How many could not be written, as on a full disk.
-    pub(crate) lost: usize,
 }
 
 impl Record {
@@ -53,7 +49,6 @@ impl Record {
         Record {
             log,
             entries: Vec::new(),
-            lost: 0,
         }
     }
 
@@ -69,19 +64,22 @@ impl Record {
         entry["at_ms"] = json!(now.unwrap_or_default().as_millis());
         let text = entry.to_string();
         let at = (self.log.end).fetch_add(text.len() as u64, Ordering::Relaxed);
-        match self.log.file.write_all_at(text.as_bytes(), at) {
-            Ok(()) => self.entries.push((at, text.len())),
-            Err(_) => self.lost += 1,
-        }
+        // As on a full disk. The thread goes on, and a page says what is missing.
+        let written = self.log.file.write_all_at(text.as_bytes(), at);
+        self.entries.push((at, written.map_or(0, |()| text.len())));
     }
 
-    /// The entries after number `after`: at most `most`, and no more than a page holds.
+    /// The entries after number `after`, of at most `most` bytes unless the first alone has more.
     pub(crate) fn page(&self, after: usize, most: usize) -> io::Result<Vec<Value>> {
         let (mut page, mut bytes) = (Vec::new(), 0);
-        for &(at, len) in self.entries.iter().skip(after).take(most) {
+        for (number, &(at, len)) in self.entries.iter().enumerate().skip(after) {
             bytes += len;
-            if bytes > PAGE && !page.is_empty() {
+            if bytes > most && !page.is_empty() {
                 break;
+            }
+            if len == 0 {
+                page.push(json!({"n": number + 1, "kind": "lost"}));
+                continue;
             }
             let mut text = vec![0; len];
             self.log.file.read_exact_at(&mut text, at)?;

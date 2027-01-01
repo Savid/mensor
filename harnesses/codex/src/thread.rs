@@ -9,23 +9,22 @@ use harness_kit::reply::clip;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::WATCH;
+use crate::agents::{Agent, Agents, encrypted};
 use crate::record::Record;
-use crate::server::Seen;
 use crate::terminal::Terminal;
 
 /// The most bytes of a step's input or result, where a few steps are told of.
-const CUT: usize = 300;
+pub(crate) const CUT: usize = 300;
 /// The most characters of a text in the record.
-const WHOLE: usize = 30_000;
+pub(crate) const WHOLE: usize = 30_000;
 /// The most of a turn's last steps that are kept beside the record.
 pub(crate) const STEPS: usize = 50;
 
 /// What a thread does, or how it came to rest, as the hooks tell it when it happens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     /// It has yet to take its prompt.
+    #[default]
     Starting,
     Working,
     /// Its turn is over, and it has answered.
@@ -65,7 +64,7 @@ impl std::fmt::Display for Step {
 }
 
 impl State {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             State::Starting => "starting",
             State::Working => "working",
@@ -73,44 +72,6 @@ impl State {
             State::Error => "error",
             State::Interrupted => "interrupted",
         }
-    }
-}
-
-/// An agent under a thread, or under another agent there.
-#[derive(Debug)]
-pub(crate) struct Agent {
-    /// Codex's id for it.
-    pub(crate) id: String,
-    /// What Codex calls its kind, as `default`.
-    kind: String,
-    /// Whether Codex's server has said the next three.
-    pub(crate) met: bool,
-    /// The thread or agent that started it.
-    under: Option<String>,
-    name: Option<String>,
-    task: String,
-    state: State,
-    /// Since when Codex's server has said that it is at rest, and no hook.
-    doubted: Option<Instant>,
-}
-
-impl Agent {
-    pub(crate) fn works(&self) -> bool {
-        self.state == State::Working
-    }
-
-    /// All but its answer.
-    pub(crate) fn facts(&self) -> Value {
-        let mut facts = json!({"agent": self.id, "type": self.kind, "state": self.state.word()});
-        for (name, value) in [("under", &self.under), ("name", &self.name)] {
-            if let Some(value) = value {
-                facts[name] = json!(value);
-            }
-        }
-        if !self.task.is_empty() {
-            facts["task"] = json!(clip(&self.task, CUT));
-        }
-        facts
     }
 }
 
@@ -135,12 +96,13 @@ pub(crate) struct Thread {
     /// Why there is none.
     pub(crate) error: String,
     pub(crate) steps: VecDeque<Step>,
-    /// Where the server behind its window listens.
-    pub(crate) server: PathBuf,
+    /// Why that could not be looked at last, if it could not.
+    pub(crate) unseen: Option<String>,
+    /// That terminal's number, which the hooks of its Codex give.
+    pub(crate) number: usize,
     /// All that it and the agents under it did.
     pub(crate) record: Record,
-    /// The agents under it, as they came.
-    pub(crate) agents: Vec<Agent>,
+    pub(crate) agents: Agents,
     /// The last of them to end its turn, and when, until its report can wake this thread no more.
     pub(crate) reports: Option<(String, Instant)>,
     /// When its turn began, and how long that took.
@@ -161,7 +123,8 @@ impl Thread {
             model,
             effort,
             terminal: None,
-            server: PathBuf::new(),
+            unseen: None,
+            number: 0,
             state: State::Starting,
             typed: false,
             told: false,
@@ -170,7 +133,7 @@ impl Thread {
             error: String::new(),
             steps: VecDeque::new(),
             record,
-            agents: Vec::new(),
+            agents: Agents::default(),
             reports: None,
             began: Instant::now(),
             took: None,
@@ -184,7 +147,7 @@ impl Thread {
 
     /// The agents under it that work.
     pub(crate) fn helpers(&self) -> impl Iterator<Item = &Agent> {
-        self.agents.iter().filter(|agent| agent.works())
+        self.agents.list.iter().filter(|agent| agent.works())
     }
 
     /// Whether its turn is over, and that of every helper, and no report of one may start another.
@@ -211,77 +174,103 @@ impl Thread {
     pub(crate) fn hear(&mut self, said: &Value) {
         self.doubted = None;
         let text = |name: &str| said[name].as_str().unwrap_or_default();
-        // An agent's hooks have its thread's session, and its own id.
-        let who = Some(text("agent_id")).filter(|id| !id.is_empty());
+        // An agent's hooks have its thread's session and its own id. One that Codex's window started as a thread has a
+        // session of its own.
+        let who = match (text("agent_id"), text("session_id")) {
+            ("", session) => Some(session).filter(|session| *session != self.id),
+            (agent, _) => Some(agent),
+        };
+        let by = who.unwrap_or(&self.id).to_owned();
         let event = text("hook_event_name");
+        let mut began = json!({"kind": "turn", "state": "working"});
+        if event == "UserPromptSubmit" {
+            began["prompt"] = json!(whole(text("prompt")));
+        }
         // An agent's start is told once, but its end after each task.
-        if let Some(id) = who
-            && matches!(event, "SubagentStart" | "PreToolUse")
-        {
-            self.at_work(id, text("agent_type"));
+        if let Some(id) = who {
+            if event != "PostToolUse" {
+                let began_so =
+                    (self.agents).at_work(id, text("agent_type"), text("turn_id"), event);
+                self.introduce();
+                if began_so || event == "UserPromptSubmit" {
+                    self.note(who, began);
+                }
+            }
+        } else if event == "UserPromptSubmit" {
+            self.typed = false;
+            if self.state != State::Working {
+                self.work();
+                self.reply.clear();
+                self.steps.clear();
+                self.began = Instant::now();
+            }
+            self.note(None, began);
+        } else if matches!(event, "PreToolUse" | "Stop") && self.state != State::Working {
+            // It works again of its own, as after a helper's report.
+            self.work();
+            self.note(None, began);
         }
         match event {
-            "UserPromptSubmit" if who.is_none() => {
-                self.typed = false;
-                if self.state != State::Working {
-                    self.work();
-                    self.reply.clear();
-                    self.steps.clear();
-                    self.began = Instant::now();
-                }
-                let prompt = whole(text("prompt"));
-                self.note(
-                    None,
-                    json!({"kind": "turn", "state": "working", "prompt": prompt}),
-                );
-            }
-            "PreToolUse" => {
-                if who.is_none() && self.state != State::Working {
-                    // It works again of its own, as after a helper's report.
-                    self.work();
-                    self.note(None, json!({"kind": "turn", "state": "working"}));
-                }
-                let input = action(&said["tool_input"]);
-                self.note(
-                    who,
-                    json!({"kind": "step", "step": text("tool_use_id"), "tool": text("tool_name"), "state": "running", "input": whole(&input)}),
-                );
-                if self.steps.len() == STEPS {
-                    self.steps.pop_front();
-                }
-                self.steps.push_back(Step {
-                    id: text("tool_use_id").to_owned(),
-                    tool: text("tool_name").to_owned(),
-                    state: "running",
-                    input: clip(&input, CUT).to_owned(),
-                    result: String::new(),
-                    agent: who.map(str::to_owned),
-                });
-            }
-            "PostToolUse" => {
-                let result = plain(&said["tool_response"]);
-                self.note(
-                    who,
-                    json!({"kind": "step", "step": text("tool_use_id"), "tool": text("tool_name"), "state": "done", "result": whole(&result)}),
-                );
-                if let Some(step) = self.steps.iter_mut().find(|s| s.id == text("tool_use_id")) {
-                    step.state = "done";
-                    step.result = end(&result);
-                }
-            }
+            "PreToolUse" => self.step(who, &by, said),
+            "PostToolUse" => self.stepped(who, &by, said),
             "Stop" | "SubagentStop" => {
                 let reply = text("last_assistant_message");
+                self.agents.over(&by);
                 if let Some(id) = who {
                     self.rest(id, State::Idle, reply);
-                    self.reports = Some((id.to_owned(), Instant::now()));
+                    // One started as a thread has nobody to report to.
+                    if event == "SubagentStop" {
+                        self.reports = Some((id.to_owned(), Instant::now()));
+                    }
                 } else {
-                    // It may have worked on after an earlier end.
-                    self.took = None;
                     reply.clone_into(&mut self.reply);
                     self.over(State::Idle);
                 }
             }
             _ => {}
+        }
+        self.introduce();
+    }
+
+    /// Takes that a step begins, `who`'s if an agent's: `by` names it or the thread.
+    fn step(&mut self, who: Option<&str>, by: &str, said: &Value) {
+        let text = |name: &str| said[name].as_str().unwrap_or_default();
+        let (id, tool) = (text("tool_use_id"), text("tool_name"));
+        self.agents.called(by, id, tool, &said["tool_input"]);
+        let input = action(&said["tool_input"]);
+        self.note(
+            who,
+            json!({"kind": "step", "step": id, "tool": tool, "state": "running", "input": whole(&input)}),
+        );
+        if self.steps.len() == STEPS {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(Step {
+            id: id.to_owned(),
+            tool: tool.to_owned(),
+            state: "running",
+            input: clip(&input, CUT).to_owned(),
+            result: String::new(),
+            agent: who.map(str::to_owned),
+        });
+    }
+
+    /// Takes that a step is done.
+    fn stepped(&mut self, who: Option<&str>, by: &str, said: &Value) {
+        let text = |name: &str| said[name].as_str().unwrap_or_default();
+        let (id, tool) = (text("tool_use_id"), text("tool_name"));
+        let result = plain(&said["tool_response"]);
+        self.note(
+            who,
+            json!({"kind": "step", "step": id, "tool": tool, "state": "done", "result": whole(&result)}),
+        );
+        if let Some(step) = self.steps.iter_mut().find(|s| s.id == id) {
+            step.state = "done";
+            step.result = end(&result);
+        }
+        let (input, answer) = (&said["tool_input"], &said["tool_response"]);
+        if let Some(id) = self.agents.answered(by, id, tool, input, answer) {
+            self.rest(&id, State::Interrupted, "");
         }
     }
 
@@ -293,89 +282,38 @@ impl Thread {
         self.record.add(entry);
     }
 
-    fn agent(&mut self, id: &str) -> Option<&mut Agent> {
-        self.agents.iter_mut().find(|agent| agent.id == id)
-    }
-
-    /// The agent `id`, of that `kind`, works.
-    fn at_work(&mut self, id: &str, kind: &str) {
-        let new = self.agent(id).is_none();
-        if new {
-            self.agents.push(Agent {
-                id: id.to_owned(),
-                kind: kind.to_owned(),
-                met: false,
-                under: None,
-                name: None,
-                task: String::new(),
-                state: State::Starting,
-                doubted: None,
-            });
-            self.note(Some(id), json!({"kind": "agent", "type": kind}));
-        }
-        let Some(agent) = self.agent(id) else { return };
-        agent.doubted = None;
-        if !agent.works() {
-            agent.state = State::Working;
-            self.note(Some(id), json!({"kind": "turn", "state": "working"}));
-        }
-    }
-
-    /// The turn of the agent `id` has ended so, with that answer, or that reason for none.
-    pub(crate) fn rest(&mut self, id: &str, state: State, said: &str) {
-        let Some(agent) = self.agent(id) else { return };
-        agent.state = state;
-        agent.doubted = None;
-        let mut entry = json!({"kind": "turn", "state": state.word()});
-        if !said.is_empty() {
-            let name = if state == State::Idle {
-                "reply"
-            } else {
-                "error"
+    /// Adds what was learned of the agents.
+    fn introduce(&mut self) {
+        for id in std::mem::take(&mut self.agents.learned) {
+            let Some(agent) = self.agents.get(&id) else {
+                continue;
             };
-            entry[name] = json!(whole(said));
+            let mut entry = agent.facts();
+            entry["kind"] = json!("agent");
+            if let Some(task) = &agent.task {
+                entry["task"] = json!(whole(task));
+            }
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("state");
+            }
+            self.record.add(entry);
+        }
+    }
+
+    /// The turn of the agent `id` has ended so, with that answer if it has one.
+    fn rest(&mut self, id: &str, state: State, reply: &str) {
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        agent.state = state;
+        let mut entry = json!({"kind": "turn", "state": state.word()});
+        if state == State::Idle {
+            entry["reply"] = json!(whole(reply));
         }
         self.note(Some(id), entry);
         if state != State::Idle {
             self.unfinished(|step| step.agent.as_deref() == Some(id));
         }
-    }
-
-    /// Takes what Codex's server says of the agent `id`.
-    pub(crate) fn meet(&mut self, id: &str, seen: Seen) {
-        let Some(agent) = self.agent(id) else { return };
-        if !agent.met {
-            agent.met = true;
-            (agent.under, agent.name, agent.task) = (seen.under, seen.name, seen.task);
-            let mut entry = json!({"kind": "agent", "type": agent.kind, "under": agent.under, "name": agent.name});
-            if !agent.task.is_empty() {
-                entry["task"] = json!(whole(&agent.task));
-            }
-            self.note(Some(id), entry);
-        }
-        let Some(agent) = self.agent(id) else { return };
-        match seen.over {
-            Some((state, why)) if agent.works() => {
-                // The hook that tells of an end may be a moment behind.
-                if agent.doubted.get_or_insert_with(Instant::now).elapsed() >= WATCH {
-                    self.rest(id, state, &why);
-                }
-            }
-            _ => agent.doubted = None,
-        }
-    }
-
-    /// The agent `id`, and all under it.
-    pub(crate) fn family(&self, id: &str) -> Vec<String> {
-        let mut family = vec![id.to_owned()];
-        let mut at = 0;
-        while let Some(of) = family.get(at).cloned() {
-            let new = (self.agents.iter()).filter(|a| a.under.as_ref() == Some(&of));
-            let new: Vec<_> = new.map(|a| a.id.clone()).collect();
-            family.extend(new.into_iter().filter(|id| *id != of));
-            at += 1;
-        }
-        family
     }
 
     fn work(&mut self) {
@@ -393,11 +331,8 @@ impl Thread {
         self.over(State::Error);
     }
 
-    /// Its turn has ended so.
+    /// It has come to rest so, and with it its turn, if that was not over.
     fn over(&mut self, state: State) {
-        self.state = state;
-        self.told = false;
-        self.took.get_or_insert(self.began.elapsed());
         let mut entry = json!({"kind": "turn", "state": state.word()});
         match state {
             State::Idle => entry["reply"] = json!(whole(&self.reply)),
@@ -407,7 +342,12 @@ impl Thread {
         if state != State::Error {
             self.error.clear();
         }
-        self.note(None, entry);
+        if self.state == State::Working {
+            self.note(None, entry);
+        }
+        self.state = state;
+        self.told = false;
+        self.took.get_or_insert(self.began.elapsed());
         // An agent's may go on.
         self.unfinished(|step| step.agent.is_none());
     }
@@ -419,10 +359,11 @@ impl Thread {
         }
     }
 
-    /// Its Codex has ended, and all that ran under it: whether that cut a turn short.
-    pub(crate) fn ended(&mut self) -> bool {
-        let cut = !self.settled();
+    /// Its Codex has ended, and all that ran under it, `why` if not by a halt: whether that cut something short.
+    pub(crate) fn ended(&mut self, why: Option<String>) -> bool {
+        let (open, cut) = (self.open(), !self.settled());
         self.terminal = None;
+        self.unseen = None;
         self.typed = false;
         self.doubted = None;
         self.reports = None;
@@ -430,8 +371,15 @@ impl Thread {
         for id in working {
             self.rest(&id, State::Interrupted, "");
         }
-        if cut {
-            self.over(State::Interrupted);
+        self.agents.end();
+        match why {
+            _ if !cut => {}
+            None => self.over(State::Interrupted),
+            Some(why) if open => self.fail(why),
+            Some(why) => {
+                self.error = why;
+                self.over(State::Error);
+            }
         }
         cut
     }
@@ -444,7 +392,7 @@ fn action(input: &Value) -> String {
         return plain(&input["command"]);
     }
     let mut input = input.clone();
-    if (input["message"].as_str()).is_some_and(|text| text.starts_with("gAAAA")) {
+    if (input["message"].as_str()).is_some_and(encrypted) {
         input["message"] = json!("(encrypted by Codex)");
     }
     plain(&input)
@@ -471,7 +419,7 @@ pub(crate) fn cap(text: &str, max: usize) -> (String, bool) {
     )
 }
 
-fn plain(value: &Value) -> String {
+pub(crate) fn plain(value: &Value) -> String {
     value
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned)
