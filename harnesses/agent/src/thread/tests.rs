@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
+use crate::claude::Claude;
 use crate::codex::Codex;
+use crate::questions::{self, Kind};
 use crate::record::Log;
 
 const THREAD: &str = "thread";
@@ -38,10 +40,14 @@ fn beside() -> Value {
 impl Told {
     /// A thread at work.
     fn new() -> Told {
+        Told::by(&Codex)
+    }
+
+    fn by(agent: &'static dyn Agent) -> Told {
         let dir = tempfile::tempdir().unwrap();
         let record = Record::new(Log::new(dir.path()).unwrap(), 0);
         let questions = Questions::new(Duration::from_mins(1));
-        let mut thread = Thread::new(&Codex, "/".into(), Options::new(), questions, record);
+        let mut thread = Thread::new(agent, "/".into(), Options::new(), questions, record);
         thread.id = THREAD.to_owned();
         let mut told = Told {
             thread,
@@ -128,6 +134,7 @@ impl Told {
             running: true,
             title: title.to_owned(),
             text: text.to_owned(),
+            column: 0,
         };
         for _ in 0..seconds {
             self.thread.seen(&screen, self.now);
@@ -566,4 +573,57 @@ fn a_message_is_told_by_its_entry_only_if_that_can_be_no_other_s() {
     told.thread.sends("blocked");
     told.prompt("blocked", &json!({}));
     assert_eq!(told.thread.taken, Some(told.thread.record.last()));
+}
+
+/// As in a session that was opened again: the hook of its start went to the daemon before.
+#[test]
+fn a_helper_first_told_of_by_a_step_works_on_after_the_turn() {
+    let mut t = Told::new();
+    t.begin("Bash", &json!({"command": "ls"}), &who("a"));
+    t.stop("waits", &json!({}));
+    assert_eq!(t.of("a", "state"), "working");
+    t.report("a");
+    assert_eq!(t.of("a", "state"), "idle");
+}
+
+#[test]
+fn what_cannot_be_shown_whole_is_not_allowed() {
+    let mut t = Told::new();
+    for text in ["x".repeat(WHOLE + 1), "short".to_owned()] {
+        let (hook, other) = UnixStream::pair().unwrap();
+        t.hooks.push(other);
+        let asks = vec![questions::may(Kind::Permission, &text)];
+        t.thread.takes(Event::Asks(asks), None, THREAD, hook, t.now);
+    }
+    let ids: Vec<_> = (t.thread.questions.open.iter())
+        .map(|open| open.id.clone())
+        .collect();
+    let mut answer = |id: &str, word: &str| t.thread.answer(id, &Ok(vec![word.to_owned()]));
+    assert!(answer(&ids[0], "Yes").unwrap_err().contains("too long"));
+    assert_eq!(answer(&ids[0], "only the first"), Ok(()));
+    assert_eq!(answer(&ids[1], "Yes"), Ok(()));
+}
+
+#[test]
+fn what_began_in_a_turn_that_failed_is_left_running_too() {
+    let mut t = Told::by(&Claude);
+    let call = json!({"tool_name": "Bash", "tool_input": {"command": "make"}, "tool_use_id": "1"});
+    for id in ["b1", "b2"] {
+        t.done(&call, &json!({"backgroundTaskId": id}), &json!({}));
+    }
+    t.hook("StopFailure", &json!({}), json!({"error": "server_error"}));
+    let left = |t: &Told| {
+        t.thread
+            .left
+            .iter()
+            .map(|left| left.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left(&t), ["b1", "b2"]);
+    assert_eq!(t.thread.left[0].what, "make");
+    t.prompt("<task-notification><task-id>b1</task-id>", &json!({}));
+    let stop =
+        json!({"tool_name": "TaskStop", "tool_input": {"task_id": "b2"}, "tool_use_id": "2"});
+    t.done(&stop, &json!({"task_id": "b2"}), &json!({}));
+    assert!(left(&t).is_empty(), "{:?}", left(&t));
 }

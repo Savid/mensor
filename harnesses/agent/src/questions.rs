@@ -12,6 +12,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::agent::unseen;
+
 /// How long handing over an answer may take.
 const HAND: Duration = Duration::from_secs(1);
 /// In the id of each that is asked here, by chance: an answer to one of an earlier daemon's reaches no other.
@@ -25,6 +27,12 @@ pub(crate) struct Question {
     pub(crate) text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) choices: Vec<Choice>,
+    /// Several of them may be chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) many: bool,
+    /// The middle of its text is left out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cut: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -33,6 +41,54 @@ pub(crate) enum Kind {
     /// It has answers to choose from.
     Choice,
     Text,
+    /// Whether a plan may be carried out.
+    Plan,
+    /// Whether one thing may be done, which the agent does not do unasked.
+    Permission,
+}
+
+/// The choices of what can only be allowed or not.
+const YES: &str = "Yes";
+const NO: &str = "No";
+
+/// Whether something of that `kind` may be done, as `text` asks. `allowed` takes the answer. A character that could hide
+/// some of it where it is shown is written out.
+pub(crate) fn may(kind: Kind, text: &str) -> Question {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && unseen(c) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    let choice = |label: &str, about: &str| Choice {
+        label: label.to_owned(),
+        about: about.to_owned(),
+    };
+    Question {
+        kind,
+        text: shown,
+        choices: vec![
+            choice(YES, "only this word allows it"),
+            choice(NO, "as do any other words, which it is told"),
+        ],
+        many: false,
+        cut: false,
+    }
+}
+
+/// Whether `answer` allows what `may` asks, or why not. Nothing but the one word does, whatever the agent.
+pub(crate) fn allowed(answer: &Answer) -> Result<(), String> {
+    match answer {
+        Ok(answers) if *answers == [YES] => Ok(()),
+        Ok(answers) if *answers == [NO] => Err("this was not allowed".to_owned()),
+        Ok(answers) => {
+            let words = answers.join(" ");
+            Err(format!("this was not allowed, with these words: {words}"))
+        }
+        Err(why) => Err(format!("nobody answered, so this is not done: {why}")),
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,6 +206,10 @@ impl Questions {
                 answers.len()
             ));
         }
+        let hides = |one: &Question| one.cut && matches!(one.kind, Kind::Plan | Kind::Permission);
+        if self.open[at].questions.iter().any(hides) && allowed(answer).is_ok() {
+            return Err("it is too long to be shown whole, so it cannot be allowed here: say no, or in other words what to do instead".to_owned());
+        }
         let one = self.open.remove(at);
         let handed = one.hand(answer);
         let past = if handed {
@@ -187,5 +247,35 @@ impl Questions {
     /// The hooks that wait, and until when.
     pub(crate) fn held(&self) -> impl Iterator<Item = (Arc<UnixStream>, Instant)> {
         (self.open.iter()).map(|one| (Arc::clone(&one.hook), one.until))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_but_the_one_word_allows_anything() {
+        let said = |words: &[&str]| Ok(words.iter().map(|&word| word.to_owned()).collect());
+        assert_eq!(allowed(&said(&["Yes"])), Ok(()));
+        for no in [
+            &[][..],
+            &[""],
+            &["yes"],
+            &["Yes "],
+            &["Yes", "Yes"],
+            &["No"],
+        ] {
+            assert!(allowed(&said(no)).is_err(), "{no:?}");
+        }
+        assert!(allowed(&Err("Yes".to_owned())).is_err());
+    }
+
+    #[test]
+    fn what_is_to_be_allowed_hides_nothing() {
+        let asked = "rm -rf /data #\r\x1b[2Kls\u{202e}\u{200b}\n\t\u{3000}ü";
+        let shown =
+            r"rm -rf /data #\u{d}\u{1b}[2Kls\u{202e}\u{200b}".to_owned() + "\n\\u{9}\u{3000}ü";
+        assert_eq!(may(Kind::Permission, asked).text, shown);
     }
 }

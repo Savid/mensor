@@ -476,7 +476,7 @@ mensor-harness, which need Linux.
 | [desktop-harness](harnesses/desktop) | Linux and [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
-| [agent-harness](harnesses/agent) | Threads of a coding agent, Codex, in its real CLI |
+| [agent-harness](harnesses/agent) | Threads of coding agents, Codex and Claude Code, in their real CLIs |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
 | [mensor-harness](harnesses/mensor) | A mensor deployment of its own: make minds with the hands and models its policy allows, ask them, end them |
 

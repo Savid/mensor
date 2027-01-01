@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""A stand-in for Claude Code 2.1.358 in a terminal: its window, how it takes a message, and when it runs which hook, as the
+real one was seen to in its default mode. With all rights it did the same, by what the harness told of it. The first word of a
+message says what its agent does.
+
+Only from its docs: that a hook can answer for a plan, that `onFailure` denies, StopFailure for other errors than an unknown
+model, and the mode that asks for nothing but what is dangerous. Assumed: how its warning of that mode looks, and that a
+helper may be gone with no hook that tells."""
+import json, os, re, signal, subprocess, sys, termios, threading, time, tty, uuid
+
+argv, fake = sys.argv[1:], os.environ.get("FAKE_SAYS", "")
+if argv == ["--version"]:
+    sys.exit(print(os.environ.get("FAKE_VERSION", "2.1.358") + " (Claude Code)"))
+if argv == ["auth", "status"]:
+    print(json.dumps({"loggedIn": False} if fake == "login" else {"loggedIn": True, "email": "private@example.com"}))
+    sys.exit(int(fake == "login"))
+EFFORTS = {"default": ["low", "high"], "haiku": ["low", "medium", "high"], "opus": ["low", "high", "max"]}
+if "-p" in argv:
+    assert "--safe-mode" in argv and json.loads(sys.stdin.readline())["request"] == {"subtype": "initialize"}
+    models = [{"value": name, "resolvedModel": f"claude-{name}-9", "displayName": name.title(), "description": "One of them",
+               "supportedEffortLevels": efforts} for name, efforts in EFFORTS.items()]
+    if fake == "mute":
+        sys.exit("no network")
+    said = {"models": {"nomodels": None, "empty": []}.get(fake, models), "account": {"email": "private@example.com"}}
+    sys.exit(print(json.dumps({"type": "control_response", "response": {"subtype": "success", "response": said}})))
+
+options = dict(arg[2:].split("=", 1) for arg in argv if "=" in arg and arg.startswith("--"))
+after = lambda name: argv[argv.index(name) + 1] if name in argv else None
+assert "--dangerously-skip-permissions" in argv
+assert os.stat(after("--settings")).st_mode & 0o777 == 0o600
+settings = json.load(open(after("--settings")))
+assert "skipDangerousModePermissionPrompt" not in settings, "accepted the warning for its user"
+for mark in ("CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"):
+    assert mark not in os.environ, f"{mark}: taken for a part of another session"
+session = after("--resume") or str(uuid.uuid4())
+model = options.get("model", "opus")
+effort = options.get("effort", "high")
+# One that there is not is left out without a word.
+effort = effort if effort in EFFORTS.get(model, []) else "high"
+
+lock = threading.Condition()
+past, typed, tasks = [], [], {}
+draft, pasted, dialog, working, turn, interrupted = "", {}, "", False, "", threading.Event()
+
+
+def draw():
+    """The whole window: what was said, then a dialog, or the row for messages, or both if something was typed there."""
+    rows = [row for text in past[-12:] for row in text.split("\n")]
+    row = draft.replace("\n", "\n  ") or ("Press up to edit queued messages" if typed else fake == "hint" and "Once fixed, send a message" or "")
+    if dialog:
+        rows += ["─" * 160, *dialog.split("\n")]
+        rows[-1] = rows[-1] if not draft else "  Send or clear your message to answer · ctrl+s to stash"
+    column = 1
+    if not dialog or draft:
+        rows += ["─" * 160, *("❯ " + row).split("\n"), "─" * 160, "  ⏵⏵ bypass permissions on"]
+        column = 3 + len(draft.split("\n")[-1])
+    title = "◐" if working and not dialog else "✳"
+    cursor = f"\x1b[{len(rows[-50:]) - 2};{column}H" if not dialog or draft else ""
+    sys.stdout.write(f"\x1b]0;{title} Claude Code\x07\x1b[2J\x1b[H" + "\r\n".join(rows[-50:]) + cursor)
+    sys.stdout.flush()
+
+
+def say(text):
+    with lock:
+        past.append(text)
+        draw()
+
+
+def hook(event, **said):
+    """Runs the hooks of this start, and has what they decide."""
+    common = {"session_id": session, "cwd": os.getcwd(), "hook_event_name": event, "prompt_id": turn}
+    if event not in ("UserPromptSubmit", "SubagentStart"):
+        common |= {"model": f"claude-{model}-9", "effort": {"level": effort}}
+    for group in settings["hooks"].get(event, []):
+        for one in group["hooks"]:
+            run = subprocess.run(one["command"], shell=True, input=json.dumps(common | said).encode(), capture_output=True,
+                                 timeout=one["timeout"], start_new_session=True)
+            assert run.returncode == 0 and not run.stderr, run
+            if run.stdout:
+                decided = json.loads(run.stdout)["hookSpecificOutput"]
+                assert decided.pop("hookEventName") == event
+                return decided
+    return {}
+
+
+def begin(name, input, who={}):
+    call = {"tool_name": name, "tool_input": input, "tool_use_id": "toolu_" + uuid.uuid4().hex[:22]}
+    return call, hook("PreToolUse", **call, **who)
+
+
+def bash(command, who={}):
+    call, _ = begin("Bash", {"command": command, "description": "Run it"}, who)
+    run = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    while run.poll() is None:
+        if not who and interrupted.is_set():
+            os.killpg(run.pid, signal.SIGKILL)
+            return None
+        time.sleep(0.02)
+    out = run.stdout.read().rstrip("\n")
+    if run.returncode:
+        hook("PostToolUseFailure", **call, error=f"Exit code {run.returncode}\n{out}", is_interrupt=False, **who)
+    else:
+        hook("PostToolUse", **call, tool_response={"stdout": out, "stderr": "", "interrupted": False}, **who)
+    return out
+
+
+def start(task):
+    """Has a helper begin, in the background as all of them."""
+    input = {"description": "a helper", "prompt": task, "subagent_type": "general-purpose"}
+    call, _ = begin("Agent", input)
+    who = {"agent_id": "a" + uuid.uuid4().hex[:16], "agent_type": "general-purpose"}
+    tasks[who["agent_id"]] = {"id": who["agent_id"], "type": "subagent", "status": "running"}
+    hook("PostToolUse", **call, tool_response={"isAsync": True, "status": "async_launched", "agentId": who["agent_id"]})
+    hook("SubagentStart", **who)
+    return who
+
+
+def wake(who, status):
+    with lock:
+        typed.append(f"<task-notification>\n<task-id>{who['agent_id']}</task-id>\n<status>{status}</status>\n</task-notification>")
+        lock.notify_all()
+
+
+def ask(text, hooked):
+    """Shows a dialog until `hooked`, what a hook says meanwhile, decides it. Nobody else does."""
+    global dialog
+    with lock:
+        dialog = text
+        draw()
+    decided = hooked()
+    while not decided:
+        time.sleep(1)
+    with lock:
+        dialog = ""
+        draw()
+    return decided
+
+
+def later(command, id):
+    """Has a command go on once the turn is over, and wake it when that is over."""
+    subprocess.run(command, shell=True, capture_output=True)
+    tasks.pop(id)
+    wake({"agent_id": id}, "completed")
+
+
+def agent(prompt):
+    """What it does for a message: its answer, or nothing if it was interrupted or failed."""
+    if prompt.startswith("\n\n<pasted_content"):
+        prompt = prompt.strip().split("\n", 1)[1].rsplit("\n", 1)[0].rstrip()
+    word, _, rest = prompt.partition(" ")
+    if word == "Background":
+        call, _ = begin("Bash", {"command": rest, "description": "Run it", "run_in_background": True})
+        id = "b" + uuid.uuid4().hex[:8]
+        tasks[id] = {"id": id, "type": "shell", "status": "running", "description": "Run it", "command": rest}
+        threading.Thread(target=later, args=(rest, id), daemon=True).start()
+        hook("PostToolUse", **call, tool_response={"stdout": "", "stderr": "", "interrupted": False, "backgroundTaskId": id})
+        return "waits for it"
+    if word == "Many":
+        for number in range(int(rest)):
+            tasks[f"b{number}"] = {"id": f"b{number}", "type": "shell", "status": "running", "command": "serve"}
+        return "serves"
+    if word == "Fetch":
+        # Its own helper for pages: the user's hooks are not run as that starts and ends.
+        call, _ = begin("Agent", {"description": "Fetch a page", "prompt": "Fetch it", "subagent_type": "web-fetch"})
+        who = {"agent_id": "a" + uuid.uuid4().hex[:16], "agent_type": "web-fetch"}
+        page, _ = begin("WebFetch", {"url": "https://example.com", "prompt": "What is it?"}, who)
+        if rest == "no":
+            hook("StopFailure", error="server_error", last_assistant_message="API Error: 529")
+            return None
+        hook("PostToolUse", **page, tool_response={"code": 200, "result": "Example Domain"}, **who)
+        said = {"status": "completed", "agentId": who["agent_id"], "agentType": "web-fetch", "content": [{"type": "text", "text": "A heading"}]}
+        hook("PostToolUse", **call, tool_response=said)
+        return "fetched"
+    if word == "Echo":
+        return rest
+    if word == "Run":
+        return bash(rest)
+    if word == "Listen":
+        bash("sleep 3")
+        with lock:
+            return "heard: " + "|".join(typed.pop(0) for _ in list(typed))
+    if word == "Ask":
+        input = {"questions": [
+            {"question": "Which color?", "header": "Color", "options": [{"label": "red", "description": "as before"}, {"label": "blue"}], "multiSelect": False},
+            {"question": "Which sizes?", "header": "Sizes", "options": [{"label": "small"}, {"label": "large"}], "multiSelect": True}]}
+        _, decided = begin("AskUserQuestion", input)
+        if decided.get("permissionDecision") == "allow":
+            assert decided["updatedInput"]["questions"] == input["questions"]
+            return json.dumps(decided["updatedInput"]["answers"], separators=(",", ":"))
+        return "denied: " + decided["permissionDecisionReason"]
+    if word == "Plan":
+        input = {"plan": "1. Do it", "planFilePath": "/fake/plan.md"}
+        _, decided = begin("ExitPlanMode", input)
+        if decided.get("permissionDecision") == "allow":
+            assert decided["updatedInput"] == input
+            return "does it"
+        return "denied: " + decided["permissionDecisionReason"]
+    if word == "Remove":
+        # Asked in every mode. A hook is asked while the dialog stands there.
+        input = {"command": "rm -rf ~/", "description": "Remove"}
+        begin("Bash", input)
+        shown = " Bash command\n rm -rf ~/\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n esc to cancel"
+        decided = ask(shown, lambda: hook("PermissionRequest", tool_name="Bash", tool_input=input).get("decision"))
+        return "removed" if decided["behavior"] == "allow" else "denied: " + decided["message"]
+    if word == "Delegate":
+        who = start("a task")
+
+        def work():
+            bash("sleep 1; echo sub", who)
+            hook("SubagentStop", last_assistant_message="SUB", background_tasks=list(tasks.values()), **who)
+            tasks.pop(who["agent_id"])
+            wake(who, "completed")
+
+        threading.Thread(target=work, daemon=True).start()
+        return "delegated"
+    if word == "Dismiss":
+        who = start("a long task")
+        call, _ = begin("TaskStop", {"task_id": who["agent_id"]})
+        tasks.pop(who["agent_id"])
+        hook("PostToolUse", **call, tool_response={"task_id": who["agent_id"], "task_type": "local_agent"})
+        return "dismissed"
+    if word == "Lose":
+        tasks.pop(start("a task that fails")["agent_id"])
+        return "lost"
+    if word == "Window":
+        ask(" Sign in to the example server?\n ❯ 1. Yes\n   2. No\n enter to confirm · esc to cancel", lambda: None)
+    return "?"
+
+
+def serve():
+    global working, turn
+    while True:
+        with lock:
+            lock.wait_for(lambda: typed)
+            prompt, working = typed.pop(0), True
+            interrupted.clear()
+            draw()
+        if prompt.startswith("<task-notification>"):
+            turn = str(uuid.uuid4())
+            hook("UserPromptSubmit", prompt=prompt)
+            answer = "took in a report"
+        elif model not in EFFORTS:
+            answer = None
+            hook("StopFailure", error="model_not_found", last_assistant_message=f"There's an issue with the selected model ({model}).")
+        else:
+            answer = agent(prompt)
+        if interrupted.is_set():
+            hook("Interrupt", source="user", reason="stop", via="terminal")
+        elif answer is not None:
+            hook("Stop", stop_hook_active=False, last_assistant_message=answer, background_tasks=list(tasks.values()), session_crons=[])
+            # Its own features run agents as well, which never start.
+            hook("SubagentStop", agent_id="aside", agent_type="", background_tasks=[])
+        with lock:
+            working = False
+            past.append(f"● {answer}")
+            draw()
+
+
+def enter(text):
+    global turn
+    say("❯ " + text.replace("\n", "\n  "))
+    with open(f"session-{session}", "a") as file:
+        file.write(text + "\0")
+    with lock:
+        turn = turn if working else str(uuid.uuid4())
+    hook("UserPromptSubmit", prompt=text)
+    with lock:
+        typed.append(text)
+        lock.notify_all()
+
+
+def key():
+    return os.read(0, 1) or os._exit(0)
+
+
+tty.setraw(0, termios.TCSANOW)
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+sys.stdout.write("\x1b[?2004h")
+# What it asks before all else, until that is answered: each with its choices.
+firsts = {
+    "trust": (f" Trust this folder?\n {os.getcwd()}", ["No, exit", "Yes, I trust this folder"]),
+    "bypass": (" WARNING: Claude Code running in Bypass Permissions mode", ["1. No, exit", "2. Yes, I accept"]),
+}
+for first in [] if os.path.exists("answered") else firsts if fake == "both" else [fake] if fake in firsts else []:
+    (text, choices), at, got = firsts[first], 0, b""
+    while got != b"\r":
+        rows = [f" {'❯' if at == n else ' '} {choice}" for n, choice in enumerate(choices)]
+        whole = "\n".join([text, *rows, " enter to confirm · esc to cancel"]).replace("\n", "\r\n")
+        sys.stdout.write("\x1b]0;✳ Claude Code\x07\x1b[2J\x1b[H" + whole)
+        sys.stdout.flush()
+        got = os.read(0, 16)
+        at = {b"\x1b[A": max(at - 1, 0), b"\x1b[B": min(at + 1, len(choices) - 1)}.get(got, at)
+    with open("answered", "a") as file:
+        file.write(choices[at].split(". ")[-1] + "\n")
+    if at == 0:
+        os._exit(0)
+if "--resume" in argv:
+    if not os.path.exists(f"session-{session}"):
+        sys.exit(f"No conversation found with session ID: {session}")
+    past += ["❯ " + text.replace("\n", "\n  ") for text in open(f"session-{session}").read().split("\0")[:-1]]
+time.sleep(0.2)
+draw()
+threading.Thread(target=serve, daemon=True).start()
+raw = b""
+while True:
+    raw += key()
+    if raw.startswith(b"\x1b[200~"):
+        if raw.endswith(b"\x1b[201~"):
+            text, raw = raw[6:-6].decode().replace("\r", "\n"), b""
+            # A long one is told to the model as pasted from somewhere else, and only named in the window.
+            if len(text) > 800 or text.count("\n") > 2:
+                name = f"[Pasted text #{len(pasted) + 1} +{text.count(chr(10))} lines]"
+                pasted[name] = f'\n\n<pasted_content id="f00d">\n{text}\n</pasted_content id="f00d">\n'
+                text = name
+            with lock:
+                draft += text
+                draw()
+    elif raw == b"\x1b":
+        import select
+
+        if not select.select([0], [], [], 0.05)[0]:
+            raw = b""
+            interrupted.set()
+    elif raw.startswith(b"\x1b"):
+        raw = raw if b"\x1b[200~".startswith(raw) else b""
+    elif raw == b"\r":
+        raw, text = b"", draft
+        if text.endswith("\\"):
+            draft = text[:-1] + "\n"
+        elif text.strip():
+            draft, text = "", text.strip()
+            for name, whole in pasted.items():
+                text = text.replace(name, whole)
+            enter(text)
+        elif dialog:
+            open("answered", "w").close()
+    elif raw == b"\x15":
+        raw, line = b"", draft.rfind("\n") + 1
+        with lock:
+            draft = draft[:line] if line < len(draft) else draft[:-1]
+            draw()
+    else:
+        try:
+            draft += raw.decode()
+            raw = b""
+        except UnicodeDecodeError:
+            continue
+        draw()

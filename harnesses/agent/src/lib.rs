@@ -1,12 +1,12 @@
 //! agent-harness: threads of a coding agent on this machine, behind the harness contract. A thread runs in the agent's
 //! real program, in a terminal, as the user would run it with no sandbox and no questions. The harness types to it, and
-//! the agent's own hooks tell what it does and give its answer. Codex is the only agent so far. What an agent asks by a
-//! hook is answered here too.
+//! the agent's own hooks tell what it does and give its answer. What an agent asks by a hook is answered here too.
 
 #![forbid(unsafe_code)]
 
 mod agent;
 mod check;
+mod claude;
 mod codex;
 mod helpers;
 pub mod hooks;
@@ -26,14 +26,14 @@ use harness_kit::reply::{Trace, cap};
 use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, caller};
 use serde_json::{Value, json};
 
-use agent::{AGENTS, Agent, NAMES, Options, Shown, Skip};
+use agent::{AGENTS, Agent, Left, NAMES, Options, Shown, Skip};
 use helpers::Helper;
 use hooks::Desk;
 use list::{Kept, List};
 use questions::{Open, Questions};
 use record::{Log, Record};
 use terminal::Terminal;
-use thread::{STEPS, State, Thread, WATCH};
+use thread::{LEFT, STEPS, State, Thread, WATCH};
 
 /// How long an agent may take until it waits for a prompt, and then to take one.
 const START: Duration = Duration::from_secs(40);
@@ -154,7 +154,7 @@ answers at once with the thread; then `thread_wait` for it.",
                 "thread_send",
                 "Send a thread a follow-up. If it is working, the message goes into the running turn. One that was halted, or that \
 ended with the session before it was opened again, goes on with all it knew. Then `thread_wait` for its answer. With `options`, such as another model, it goes on with those from its \
-next turn on, and keeps its id and all it knows. They can be given without `text`, at any time: a turn at work is not cut short.",
+next turn on, and keeps its id and all it knows. They can be given without `text`, at any time: a turn at work is not cut short. What an earlier turn left running ends with the change.",
             )
             .field(thread().required())
             .field(prompt("text", "The follow-up."))
@@ -173,10 +173,10 @@ not yet settled, or whose answer was not given yet.",
                 "thread_answer",
                 "Answer a question that a thread asks, by its id from `thread_wait`. The thread, or the helper that asks, waits until \
 then, and gets no other message meanwhile. One that is not answered in time, or whose thread is halted, has no answer, \
-which is never taken for a yes. Then `thread_wait` again.",
+which is never taken for a yes. Of a `permission`, something that the agent does not do unasked because it may do harm, read what it is and where first. Then `thread_wait` again.",
             )
             .field(Field::line("question", "The question's id.", 1, 80).required())
-            .field(Field::texts("answers", "An answer to each thing it asks, in order: the label of a choice, or words of your own.", ASKED, (1, 4000)))
+            .field(Field::texts("answers", "An answer to each thing it asks, in order: the label of a choice, or words of your own; for one with `many`, all the labels that apply, with commas.", ASKED, (1, 4000)))
             .field(Field::line("why", "Instead of answers: why there are none.", 1, 4000))
             .operand("question"),
             Spec::new("thread_read", "Read a thread's state and its last answer, without waiting.")
@@ -490,11 +490,16 @@ impl Agents {
         }
         let Some(entry) = entry else {
             let thread = &self.desk.threads()[at];
+            let mut view = format!("{} has these options from its next turn on", thread.id);
+            if thread.options != thread.given && !thread.left.is_empty() {
+                let _ = write!(
+                    view,
+                    "\nThat ends what it left running: {}",
+                    names(&thread.left)
+                );
+            }
             return Reply::new(Reason::Done, "")
-                .view(format!(
-                    "{} has these options from its next turn on",
-                    thread.id
-                ))
+                .view(view)
                 .facts(&facts(thread, self.clock))
                 .trace(trace);
         };
@@ -516,9 +521,19 @@ impl Agents {
     }
 
     fn hand(&mut self, at: usize, entry: &str) -> Result<Reply, String> {
+        let left = self.desk.threads()[at].left.clone();
         let Some(terminal) = self.changes(at)? else {
-            let skipped = self.run(at, entry)?;
-            return Ok(self.told(at, "goes on", skipped));
+            let mut ended = String::new();
+            if !left.is_empty() {
+                ended = format!(
+                    "\nFor its new options this was ended, which it had left running: {}",
+                    names(&left)
+                );
+            }
+            let skipped = self.run(at, entry).map_err(|why| format!("{why}{ended}"))?;
+            let mut reply = self.told(at, "goes on", skipped);
+            reply.view += &ended;
+            return Ok(reply);
         };
         if self.say(at, &terminal, entry)? {
             return Ok(self.told(at, "has the message", None));
@@ -568,13 +583,15 @@ impl Agents {
             let ran = std::mem::take(&mut thread.runs);
             let name = thread.agent.about().name;
             let hook = format!("{} {} {name}", self.hook, self.terminals);
-            let argv = thread.agent.launch(thread, &hook, self.held);
+            let file = terminal.dir.with_extension("json");
+            let argv = thread.agent.launch(thread, &hook, self.held, &file);
             let options = thread.options.clone();
             (thread.agent, thread.folder.clone(), options, argv, ran)
         };
         let effort = options.get("effort");
-        let run =
-            open(agent, &terminal, &folder, &argv, effort).and_then(|(empty, runs, skipped)| {
+        let run = argv
+            .and_then(|argv| open(agent, &terminal, &folder, &argv, effort))
+            .and_then(|(empty, runs, skipped)| {
                 {
                     let thread = &mut self.desk.threads()[at];
                     thread.empty = empty;
@@ -1079,6 +1096,13 @@ fn tell(thread: &mut Thread, clock: Clock, args: &Args, helpers: bool) -> (Strin
         facts["error"] = json!(thread.error);
         let _ = writeln!(data, "{}", thread.error);
     }
+    for left in thread.left.iter().take(LEFT) {
+        let _ = writeln!(
+            data,
+            "[left running, {} {}] {}",
+            left.kind, left.id, left.what
+        );
+    }
     for open in &thread.questions.open {
         let _ = match &open.helper {
             Some(helper) => writeln!(data, "[question {}, of {helper}]", open.id),
@@ -1155,7 +1179,8 @@ fn open(
                 }
             }
             Shown::Ready if !row.is_empty() => return Ok((row.to_owned(), runs, skipped)),
-            Shown::Ready | Shown::Busy => {}
+            // As it is drawn, for a moment.
+            Shown::Ready | Shown::Busy | Shown::Unknown => {}
             Shown::Skips(skip) => {
                 terminal.press(skip.keys)?;
                 skipped = Some(skip);
@@ -1163,7 +1188,7 @@ fn open(
             Shown::Asks => {
                 return Err(format!(
                     "{name} asks its user something first, to be answered once by running `{}` in {}. It shows:\n{}",
-                    argv[0],
+                    agent.about().version[0],
                     folder.display(),
                     screen.end()
                 ));
@@ -1215,8 +1240,20 @@ fn line(thread: &Thread, still: bool) -> String {
     if let Some(why) = &thread.unseen {
         let _ = write!(line, "\nit could not be looked at just now: {why}");
     }
+    if let (Some(effort), Some(runs)) = (thread.given.get("effort"), thread.runs.get("effort"))
+        && effort != runs
+    {
+        let _ = write!(line, "\nit runs with the effort {runs}, not {effort}");
+    }
     for helper in thread.working() {
         let _ = write!(line, "\n{} under it is working", helper.id);
+    }
+    match thread.left.len() {
+        0 => {}
+        1 => line += "\nit left 1 thing running, which may wake it",
+        left => {
+            let _ = write!(line, "\nit left {left} things running, which may wake it");
+        }
     }
     if let Some((helper, _)) = &thread.reports {
         let _ = write!(
@@ -1247,6 +1284,13 @@ fn facts(thread: &Thread, clock: Clock) -> Value {
         let open: Vec<_> = thread.questions.open.iter().map(Open::facts).collect();
         facts["questions"] = json!(open);
     }
+    if !thread.left.is_empty() {
+        let (left, more) = thread.left.split_at(thread.left.len().min(LEFT));
+        facts["left"] = json!(left);
+        if !more.is_empty() {
+            facts["left_more"] = json!(more.len());
+        }
+    }
     if let Some(screen) = &thread.window {
         facts["window"] = json!(screen);
     }
@@ -1274,10 +1318,24 @@ fn known(kept: &Kept) -> Result<(&'static dyn Agent, Options), String> {
 
 /// What to paste into the window of `agent` to send it `text`, or why that cannot be sent.
 fn entry(agent: &dyn Agent, text: &str) -> Result<String, String> {
-    if text.trim().is_empty() {
+    if agent::visible(text).is_empty() {
         return Err("the message is empty".to_owned());
     }
+    // A terminal takes one for a key. Said here, before anything is started or typed.
+    if text.contains(|c: char| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+        return Err("the message holds a control character other than a line break or a tab, which a terminal would take for a key: leave it out".to_owned());
+    }
     agent.entry(text)
+}
+
+/// What a turn `left` running, in a line.
+fn names(left: &[Left]) -> String {
+    let names = left.iter().map(|left| format!("{} {}", left.kind, left.id));
+    let mut names = names.take(LEFT).collect::<Vec<_>>().join(", ");
+    if left.len() > LEFT {
+        let _ = write!(names, " and {} more", left.len() - LEFT);
+    }
+    names
 }
 
 /// The line that has this program tell the daemon at `socket`.

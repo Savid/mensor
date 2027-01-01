@@ -1,13 +1,14 @@
 //! Codex: its command line and settings, its [hooks](https://learn.chatgpt.com/docs/hooks.md), what its window shows, and
 //! how it takes a message.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::agent::{
-    About, Agent, Call, Did, Does, Done, Event, Heard, Model, Setting, Shown, Skip, Start,
+    About, Agent, Call, Did, Does, Done, Event, Heard, Model, Setting, Shown, Skip, Start, visible,
 };
 use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
@@ -47,6 +48,7 @@ pub(crate) const ABOUT: About = About {
     version: &["codex", "--version"],
     login: &["codex", "login", "status"],
     models: &["codex", "debug", "models"],
+    asked: "",
     listed: "what OpenAI offers this login, or what Codex came with if it could not ask. Only a turn shows whether this account may use one",
     // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
     clear: ("\\x15", 2000),
@@ -72,7 +74,13 @@ impl Agent for Codex {
     }
 
     /// Its settings count for this start only; all others are the user's.
-    fn launch(&self, thread: &Thread, hook: &str, held: Duration) -> Vec<String> {
+    fn launch(
+        &self,
+        thread: &Thread,
+        hook: &str,
+        held: Duration,
+        _file: &Path,
+    ) -> Result<Vec<String>, String> {
         let mut settings = hooks(hook, held);
         // What `screen` reads.
         settings.push("tui.terminal_title=[\"activity\",\"run-state\",\"reasoning\"]".to_owned());
@@ -103,7 +111,7 @@ impl Agent for Codex {
         if !thread.id.is_empty() {
             argv.extend(["resume".to_owned(), thread.id.clone()]);
         }
-        argv
+        Ok(argv)
     }
 
     fn screen(&self, screen: &Screen, typed: bool) -> Shown {
@@ -121,7 +129,7 @@ impl Agent for Codex {
     }
 
     fn entry(&self, text: &str) -> Result<String, String> {
-        if text.trim_start().starts_with(['!', '/']) {
+        if visible(text).starts_with(['!', '/']) {
             return Err("Codex takes a message that begins with `!` or `/` as a command to itself, which cannot be followed: begin with a word".to_owned());
         }
         // A space at the end closes the menu that Codex opens for a name after `@` or `$`, where Enter would take its
@@ -143,12 +151,12 @@ impl Agent for Codex {
     }
 
     /// Those that Codex's own picker shows, in its order.
-    fn models(&self, words: &str) -> Option<Vec<Model>> {
+    fn models(&self, words: &str) -> Result<Vec<Model>, String> {
         let list = words.lines().find_map(|line| {
             let line: Value = serde_json::from_str(line).ok()?;
             line["models"].as_array().cloned()
         });
-        let mut list = list?;
+        let mut list = list.ok_or(words)?;
         list.retain(|model| model["visibility"] == "list");
         list.sort_by_key(|model| model["priority"].as_i64());
         let models = list.iter().filter_map(|model| {
@@ -161,7 +169,7 @@ impl Agent for Codex {
                 effort: text(model, "default_reasoning_level"),
             })
         });
-        Some(models.collect())
+        Ok(models.collect())
     }
 
     /// Among what came after the last message, which is above the row for the next.
@@ -214,14 +222,17 @@ impl Agent for Codex {
             "PostToolUse" => Event::Stepped(Done {
                 does: does(&tool, &input).0,
                 did: did(&id, &tool, &input, &result),
+                left: None,
                 id,
                 tool,
                 result,
+                failed: false,
             }),
             "Stop" | "SubagentStop" => Event::Over {
                 reply: text("last_assistant_message"),
                 // A thread that Codex's window started has nobody to report to.
                 reports: hook == "SubagentStop",
+                left: None,
             },
             _ => return None,
         };
@@ -229,8 +240,10 @@ impl Agent for Codex {
             session: text("session_id"),
             helper: Some(text("agent_id")).filter(|id| !id.is_empty()),
             kind: text("agent_type"),
+            silent: false,
             turn: text("turn_id"),
             model: Some(text("model")).filter(|model| !model.is_empty()),
+            effort: None,
             event,
         })
     }
@@ -384,6 +397,8 @@ fn asks(tool: &str, input: &Value) -> Option<Vec<Question>> {
                 .or(text(asked, "title"))
                 .unwrap_or_default(),
             choices,
+            many: false,
+            cut: false,
         }
     });
     Some(asked.collect()).filter(|asked: &Vec<_>| !asked.is_empty())
@@ -415,6 +430,7 @@ fn start(id: &str, input: &Value, answer: &Value) -> Start {
         task: text(input, "message").filter(|text| !encrypted(text)),
         // Those that a script of its model makes may, whose ids begin otherwise than the model's own.
         outlasts: !id.starts_with("call_"),
+        over: None,
     }
 }
 

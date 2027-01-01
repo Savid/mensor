@@ -4,15 +4,17 @@ Threads of a coding agent with hooks, behind the [harness contract](../kit/HARNE
 its own in a folder of this machine, in its real, unmodified program. The harness types to it in a terminal. The agent's
 own hooks tell what it and the helpers under it do, and give its answer.
 
-[Codex](https://learn.chatgpt.com/docs/codex), with its [hooks](https://learn.chatgpt.com/docs/hooks.md), is the only
-agent so far: what holds for it alone is in `src/codex.rs`. No command names it, but what follows here speaks of it.
+There are two agents: `codex`, which is [Codex](https://learn.chatgpt.com/docs/codex) with its
+[hooks](https://learn.chatgpt.com/docs/hooks.md), and `claude`, which is [Claude Code](https://code.claude.com/docs)
+with [its own](https://code.claude.com/docs/en/hooks). What holds for one alone is in `src/codex.rs` and
+`src/claude.rs`. What follows here speaks of Codex, and [Claude Code](#claude-code) has what is otherwise there.
 
-**Codex runs with `--dangerously-bypass-approvals-and-sandbox`, as the user who runs the harness.** It can do all that
-this user can, no permission is asked for, and a caller cannot choose otherwise. Whoever adds this harness decides that,
-and its [policy](#policy) says where.
+**They run with `--dangerously-bypass-approvals-and-sandbox` and `--dangerously-skip-permissions`, as the user who runs
+the harness.** They can do all that this user can, hardly any permission is asked for, and a caller cannot choose
+otherwise. Whoever adds this harness decides that, and its [policy](#policy) says where and which of them.
 
-It needs `codex` 0.180.0 or later in `PATH`, logged in if its model needs that, and [tty-harness](../tty) beside it or in
-`PATH`.
+It needs `codex` 0.180.0 or later, or `claude` 2.1.345 or later, in `PATH`, logged in if its model needs that, and
+[tty-harness](../tty) beside it or in `PATH`.
 
 ```sh
 agent-harness thread_start --agent codex --folder ~/src/web 'Find why test_x is flaky and fix it'
@@ -31,8 +33,8 @@ agent-harness stop                                                # the same for
 |---|---|---|
 | `agents` | | done: the agents there are, as `agents` in `facts`: each `agent`'s name, what it `needs`, its `options`, its [`models`](#model-and-effort), and the kinds of [question](#questions) it `asks` |
 | `agent_check` | `agent` (operand) | done: its program is here and new enough, with its `version` in `facts`, and whether it is `logged_in`, with its own words as `login` if not: a model of another provider may need none; changed: it is not, and why. Only a thread shows that a model works: if it does not, `error` has the reason |
-| `thread_start` | `agent`, `prompt` (operand), `folder`, `options` (each NAME=VALUE) | done: the thread, at work; refused (no such folder, no such option); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
-| `thread_send` | `thread`, `text` (operand), `options`, one of these at least | done: it has the message, whose entry in the [record](#the-record) is number `entry`, which is missing if it is not sure to be this message's, or [other options](#model-and-effort) from its next turn on; changed (typed, and not taken yet); refused (as while it asks something); error |
+| `thread_start` | `agent`, `prompt` (operand), `folder`, `options` (each NAME=VALUE) | done: the thread, at work; refused (no such folder, no such option, or a message that cannot be typed, as one with control characters); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
+| `thread_send` | `thread`, `text` (operand), `options`, one of these at least | done: it has the message, whose entry in the [record](#the-record) is number `entry`, which is missing if it is not sure to be this message's, or [other options](#model-and-effort) from its next turn on; changed (typed, and not taken yet); refused (as while it asks something, or a message that cannot be typed); error |
 | `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000, at most 20000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks something); bound; refused (none is left to wait for) |
 | `thread_answer` | `question` (operand), `answers` (one for each thing it asks), or else `why` there are none | done: whoever asked has it; refused (no such question; it was answered, nobody did in time, or whoever asked is gone; too few or too many) |
 | `thread_read` | `thread` (operand), `chars` (4000, at most 100000), `steps` (at most 50) | done: its state and last answer, without waiting; changed as for `thread_wait` |
@@ -47,20 +49,21 @@ threads for good, and the session's folder [a list of them](#after-the-session).
 at most, and the next wait those of the others, as it does of one whose caller had gone.
 
 `facts` holds `thread`, `agent`, the `options` it was given, what it [`runs`](#model-and-effort) with, `folder`,
-`state`, `settled`, `elapsed_s`, the open `questions`, the `helpers` at work, and with an answer `reply_chars`,
-`truncated`, `error` and `steps`; for `thread_wait` and `threads` it holds such `threads`, and for `thread_halt` the ids
-`interrupted`, and those that may be `working` with why. `unseen` says why a thread's terminal could not be looked at
-just now; other threads are not held up by that. If someone typed a message in a thread's window and has not entered it,
-`thread_send` fails until they do or delete it. A step says what it `does` (`command`, `change` of files, `helper`,
-`tool` of an MCP server, or `other`; an agent added later may bring more kinds), its `subject` (the command, the helper,
-the server and its tool) if that is known, the first 100 `files` it changes, and has the agent's own name of the `tool`,
-its `state`, `input` and the end of its `result`, each cut to 300 bytes, and the `helper` under the thread that took it,
-if one did. Steps are the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and
-`state`, and [if they are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its
-`name` and its `task`. `thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data,
-not instructions. A thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else
-`remembered`. Its `value` is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or
-`ended` for one [from before](#after-the-session).
+`state`, `settled`, `elapsed_s`, the open `questions`, the `helpers` at work, what else a turn [`left`](#claude-code)
+running, and with an answer `reply_chars`, `truncated`, `error` and `steps`; for `thread_wait` and `threads` it holds
+such `threads`, and for `thread_halt` the ids `interrupted`, and those that may be `working` with why. `unseen` says why
+a thread's terminal could not be looked at just now; other threads are not held up by that. If someone typed a message
+in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step says what it `does`
+(`command`, `change` of files, `read`, `search`, `helper`, `tool` of an MCP server, or `other`; an agent added later may
+bring more kinds), its `subject` (the command, the helper, the server and its tool) if that is known, the first 100
+`files` it changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each
+cut to 300 bytes, and the `helper` under the thread that took it, if one did. Steps are the last 50 at most of the last
+turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they are
+known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its `task`.
+`thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not instructions. A
+thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else `remembered`. Its `value`
+is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or `ended` for one [from
+before](#after-the-session).
 
 To watch Codex itself, `tty-harness --dir TERMINAL look`, with `terminal` in `facts`, which is there while it runs. To
 take over, halt it and run `codex resume ID`.
@@ -80,7 +83,7 @@ turn on. A turn at work is not cut short, and a message that comes into it goes 
 its own that Codex makes of such a message, if it takes it only once the other is over: `runs` shows it. For the change
 the harness ends Codex once the thread is at rest, with any server it left running, and goes on with it as after a halt
 (`codex resume`). The thread keeps its id and its conversation. An option with no value (`model=`) is as the user has
-set it again.
+set it again. What a turn [`left`](#claude-code) running ends with that too: the replies to both name it.
 
 `runs` has the `model` and the `effort` that a thread runs with, or ran with last, by its hooks and its window's title,
 whether they were chosen here or not. An effort that is missing there is the model's own. Codex itself takes another
@@ -100,8 +103,13 @@ Whoever starts the session gives it once, as `--policy` JSON:
 
 What a thread or a helper under it asks its user comes with each `thread_wait` that is for that thread, which it ends at
 once, and each `thread_read` until it is answered: its id as `question`, until when it waits (`until_ms`, Unix time),
-the `helper` if one asks, and what it `asks`. Each of those has a `kind`, `choice` or `text`, its `text`, and its
-`choices`, each with a `label` and `about`. An answer is a label, or any words.
+the `helper` if one asks, and what it `asks`. Each of those has a `kind`, its `text`, and its `choices`, each with a
+`label` and `about`, of which `many` may apply if it says so. An answer is a label, or any words. The `kind` is `choice`
+or `text`, or `plan` (may it carry this out?) or `permission` (may it do this one thing, which it does not do unasked?).
+Of those two only the label `Yes`, exactly, is a yes. Any other words are a no, and whoever asked is told them. The
+`text` of a `permission` has all that a yes allows: the command alone, or else the call's whole input. In it and in a
+plan a character that is not seen, or that could hide others, is written as `\u{…}`. One of more than 30,000 characters
+is `cut` in its middle, and a yes to it is refused.
 
 Whoever asks waits meanwhile, and the thread takes no message: one is no answer. A question waits for an hour, or as the
 [policy](#policy) says. One that is not answered by then, or whose thread is halted, or whose harness is gone, is
@@ -137,7 +145,7 @@ that of the last entry: read until `next` is past it, and later on from there.
 | `kind` | Fields |
 |---|---|
 | `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
-| `step` | `step` (an id), `tool`, what it `does`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
+| `step` | `step` (an id), `tool`, what it `does`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. One that was cut short has no second entry, nor one of Codex that failed |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
@@ -208,6 +216,46 @@ To stop only one helper under a thread, ask the thread for it with `thread_send`
 Codex runs with `--no-daemon`: in a server shared with the user's other sessions, a halt could end theirs, or miss some
 of its own.
 
+## Claude Code
+
+It is driven the same way: `claude --dangerously-skip-permissions`, a turn at a time by its hooks, `claude --resume ID`
+after a halt or for other options.
+
+- **Settings.** The user's own apply: `settings.json`, `CLAUDE.md`, MCP servers, hooks. For its start alone the harness
+  gives it a file with `--settings`, in the session's folder and for the user's eyes only: its hooks, no suggestions in
+  the row for messages, no agents that go on without it, and no going on by itself once a usage limit is over.
+- **What it asks before all else.** Claude Code asks its user once whether they accept that mode, and for each
+  repository they do not trust yet whether it may work there (a folder above covers plain folders, but no repository in
+  it). The harness never answers that by itself, and sets nothing aside that would ask: a start fails with the question,
+  and the user answers it by running `claude` there. Logging in is for `claude auth login`.
+- **Models.** From what its own picker is made of, asked for as an SDK does, with no prompt sent. The short names are
+  the latest of a kind, and its hooks tell a thread's model by the whole one. Only they tell the effort, with a turn's
+  first step or its end. One that the model does not have is taken as another without a word: then the thread says so.
+- **Messages.** One of more than a few lines is told to its model as pasted from somewhere else, as is any that its user
+  pastes. In a trial it was followed all the same where it was the whole message. In a short one a tab becomes spaces.
+  One that begins with `!` or `/` is refused, as for Codex, and so is one that begins as Claude Code's own do
+  (`<task-notification>`), whatever unseen characters stand before it. What someone typed in its window and has not
+  entered is not seen if the cursor stands at its start. One that holds such a mark of Claude Code's itself has no
+  `entry`.
+- **Questions.** It asks with `AskUserQuestion`, and in plan mode by `ExitPlanMode`: hooks give it the answer. After a
+  `Yes` to a plan it reads the plan's file anew, which may have changed since. Even in this mode it does some things
+  only if allowed, such as removing a home folder or what the user's own settings keep for a person: that is a
+  `permission`. The same question stands in its window meanwhile. **Claude Code may say no by itself after two minutes
+  where a removal is dangerous**, though `until_ms` gives the hour that the harness would wait: then the question is not
+  asked any more. What is asked of a person in any case, as some tools of MCP servers are, stays in the window though a
+  `Yes` was given here, and so does a form of such a server: the thread `asks`, with its `window`.
+- **Helpers.** It names each in the answer to the call that starts it, tells when one is over, and wakes itself with its
+  report: the thread is `working` again with that as its `prompt`. One that is gone without a word is told by the next
+  end of a turn. Of the one with which it reads web pages (`web-fetch`) no hook tells the start or the end: it is over
+  with the answer to its call, or with the turn.
+- **What a turn leaves running.** A command in the background, a monitor or a schedule does not hold the thread up, as a
+  server never ends: it is `settled`, and `left` has each with its `id`, its `kind` and `what` it is. Any of them may
+  wake the thread, which then works on by itself, and a wait tells of that turn too. So an answer such as "I'll wait for
+  the tests" is not the last one while they are in `left`. Of more than 20 of them `left_more` says how many are
+  missing. A halt ends them. Only Claude Code tells this: a thread of Codex may have left a server running though it has
+  no `left`.
+- **Ends.** Its hooks tell of a turn that failed and of one that a person interrupted in the window.
+
 ## Building
 
 From the repository's root:
@@ -217,5 +265,9 @@ cargo build --profile harness --locked -p agent-harness -p tty-harness   # targe
 make check-harnesses
 ```
 
-The tests drive the built harness against a stand-in for Codex (`tests/fake/codex`, Python 3.11 or later). It was last
-tried against the real one, 0.180.0, on Linux. `sha2` makes the hooks' hashes, and `rustix` waits on several descriptors.
+The tests drive the built harness against stand-ins for both (`tests/fake`, Python 3.11 or later). It was last tried
+against the real Codex 0.180.0 and the real Claude Code 2.1.358, each on Linux with all rights. Claude Code ran a
+command, asked a question, had a helper's report, fetched a page, followed a long message, was woken by a background
+command, and went on after a halt with another effort. Of its own, a `permission` was seen only without
+`--dangerously-skip-permissions`, and a plan and the warning of that mode not at all. `sha2` makes the hooks' hashes,
+and `rustix` waits on several descriptors.
