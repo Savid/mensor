@@ -99,7 +99,8 @@ fn said(hook: &UnixStream) -> Option<(usize, Value)> {
     // macOS refuses that once the other end has closed, and nothing is waited for then.
     let _ = hook.set_read_timeout(Some(TELL));
     let mut said = String::new();
-    hook.take(SAID_MAX).read_to_string(&mut said).ok()?;
+    // The number and the end of its line come first.
+    hook.take(SAID_MAX + 64).read_to_string(&mut said).ok()?;
     let (number, said) = said.split_once('\n')?;
     Some((number.parse().ok()?, serde_json::from_str(said).ok()?))
 }

@@ -2,8 +2,9 @@
 //! the tty-harness it runs.
 
 use std::cell::OnceCell;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -539,6 +540,37 @@ fn a_step_with_a_huge_result_ends_in_the_record_too() {
     s.wait();
     let done = json!({"kind": "step", "state": "done", "result": "(too long to keep)"});
     assert_eq!(those(&s.record(20_000), &done).len(), 1);
+}
+
+/// The number of the terminal, which goes before it, does not count.
+#[test]
+fn the_longest_that_a_hook_may_say_is_heard() {
+    let s = Session::new();
+    let started = s.start("Echo x");
+    s.wait();
+    let mut said = json!({
+        "session_id": started["facts"]["thread"],
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Long",
+        "tool_input": {"command": ""},
+    });
+    let left = 16 * 1024 * 1024 - said.to_string().len();
+    said["tool_input"]["command"] = json!("x".repeat(left));
+    let mut hook = Command::new(BIN)
+        .arg("hook")
+        .arg(s.folder().join(".it's a session/hooks"))
+        .arg("1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = hook.stdin.take().unwrap();
+    stdin.write_all(said.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    assert!(hook.wait().unwrap().success());
+    let until = Instant::now() + Duration::from_secs(10);
+    while those(&s.record(100_000), &json!({"tool": "Long"})).is_empty() {
+        assert!(Instant::now() < until);
+    }
 }
 
 /// Its terminal hangs, or its client fails.
